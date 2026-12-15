@@ -9,8 +9,17 @@ set(_project "${BUILD_ROOT}/project")
 file(REMOVE_RECURSE "${BUILD_ROOT}")
 file(MAKE_DIRECTORY "${BUILD_ROOT}")
 
+# Config-aware selection: single-config generators pass BUILD_TYPE;
+# multi-config generators leave BUILD_TYPE empty and default to Debug.
+# Configure, build and install all use the same effective config, and
+# --config is never passed empty.
+set(_effective_config "${BUILD_TYPE}")
+if(_effective_config STREQUAL "")
+  set(_effective_config "Debug")
+endif()
+
 execute_process(COMMAND ${CMAKE_COMMAND} --install ${BUILD_DIR}
-  --prefix "${_install}" --config ${BUILD_TYPE}
+  --prefix "${_install}" --config ${_effective_config}
   RESULT_VARIABLE _res OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
 if(NOT _res EQUAL 0)
   message(FATAL_ERROR "install failed: ${_err} ${_out}")
@@ -18,7 +27,7 @@ endif()
 
 set(_config_args
   -DCMAKE_PREFIX_PATH=${_install}
-  -DCMAKE_BUILD_TYPE=${BUILD_TYPE})
+  -DCMAKE_BUILD_TYPE=${_effective_config})
 if(DEFINED SANITIZERS)
   list(APPEND _config_args -DZETA_FRAMEWORK_SANITIZERS=${SANITIZERS})
 endif()
@@ -32,15 +41,20 @@ if(NOT _res EQUAL 0)
   message(FATAL_ERROR "downstream configure failed: ${_err} ${_out}")
 endif()
 
-execute_process(COMMAND ${CMAKE_COMMAND} --build "${_project}" --config ${BUILD_TYPE}
+execute_process(COMMAND ${CMAKE_COMMAND} --build "${_project}" --config ${_effective_config}
   RESULT_VARIABLE _res OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
 if(NOT _res EQUAL 0)
   message(FATAL_ERROR "downstream build failed: ${_err} ${_out}")
 endif()
 
-set(_exe "${_project}/downstream_main")
+set(_exe_name "downstream_main")
 if(WIN32)
-  string(APPEND _exe ".exe")
+  string(APPEND _exe_name ".exe")
+endif()
+set(_exe "${_project}/${_exe_name}")
+# Multi-config generators place the executable in a config subdirectory.
+if(EXISTS "${_project}/${_effective_config}/${_exe_name}")
+  set(_exe "${_project}/${_effective_config}/${_exe_name}")
 endif()
 execute_process(COMMAND "${_exe}"
   RESULT_VARIABLE _res OUTPUT_VARIABLE _out ERROR_VARIABLE _err)

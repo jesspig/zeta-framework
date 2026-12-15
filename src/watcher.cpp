@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <thread>
 #include <utility>
 
 namespace zeta::framework {

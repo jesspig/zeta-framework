@@ -1,0 +1,9 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(zeta-runtime)
+
+include(${CMAKE_CURRENT_LIST_DIR}/zeta-framework-targets.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/ZetaFrameworkExtension.cmake)
+
+check_required_components(zeta-framework)

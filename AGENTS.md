@@ -11,12 +11,12 @@
 
 ## 环境与命令
 
-- 语言与构建：C++20，CMake；preset 由 bootstrap 任务建立，建成后以 preset 名替换下方通用命令。
-- 配置：`cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug`
-- 构建：`cmake --build build`
-- 全量测试：`ctest --test-dir build --output-on-failure`
-- 单个测试：`ctest --test-dir build -R <pattern> --output-on-failure`
-- 上游仓只经其安装产物以 find_package 消费（同级旁路构建目录）；不要从源码树直接包含上游的内部头。
+- 语言与构建：C++20，CMake presets（dev / release / asan，均为 Ninja + clang++）。
+- 配置：`cmake --preset dev`
+- 构建：`cmake --build --preset dev`
+- 全量测试：`ctest --preset dev --output-on-failure`
+- 单个测试：`ctest --preset dev -R <pattern> --output-on-failure`
+- 本仓构建经钉版子模块以 add_subdirectory 消费上游目标 zeta_runtime（见根 CMakeLists.txt）；下游经安装产物以 find_package 消费；不要包含上游的内部头。
 
 ## 代码风格
 

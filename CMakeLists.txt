@@ -63,7 +63,7 @@ target_include_directories(zeta_framework PUBLIC
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_compile_features(zeta_framework PUBLIC cxx_std_20)
-set_target_properties(zeta_framework PROPERTIES CXX_EXTENSIONS OFF OUTPUT_NAME zeta_framework)
+set_target_properties(zeta_framework PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON OUTPUT_NAME zeta_framework)
 target_link_libraries(zeta_framework PUBLIC zeta_runtime PRIVATE zeta_framework_sqlite3 $<BUILD_INTERFACE:${CMAKE_DL_LIBS}>)
 if(WIN32)
   target_link_libraries(zeta_framework PRIVATE ws2_32)

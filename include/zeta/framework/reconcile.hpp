@@ -1,0 +1,147 @@
+#pragma once
+
+// Configuration reconciliation and transactional reload (IF-04).
+//
+// A component is a named bundle of contributions carried by one
+// runtime fiber. Activation registers every contribution as a fiber
+// effect (DR-03): the inverse unregisters it, so coeffect-driven
+// deactivation and full dispose both clean up exactly. Whether a
+// fiber activates is decided solely by its coeffect requirements
+// (DR-01): init levels never enter this path.
+//
+// Reload eligibility is the conjunction of three gates judged at
+// registration time: manifest valid, digest verified, init level
+// sufficient. A component failing any gate is downgraded
+// automatically at registration (recorded with the failing gate as
+// the reason) and is skipped by reload, staying installed as-is.
+//
+// reload_all is transactional (DR-02): snapshot the eligible running
+// set, dispose it fully in reverse order, install the new specs as
+// fresh fibers, and on any install failure dispose the partial set
+// and reinstall the snapshot. There is no in-place patching.
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "zeta/framework/contribution.hpp"
+#include "zeta/framework/resources.hpp"
+#include "zeta/runtime/fiber.hpp"
+
+namespace zeta::framework {
+
+struct EligibilityInput {
+  bool manifest_ok = true;
+  bool digest_ok = true;
+  bool level_ok = true;
+};
+
+struct ReloadEligibility {
+  bool eligible = true;
+  std::string reason;
+};
+
+ReloadEligibility evaluate_eligibility(const EligibilityInput& input);
+
+struct ComponentSpec {
+  std::string id;
+  std::vector<Contribution> contributions;
+  std::vector<runtime::Requirement> coeffect_requirements;
+  EligibilityInput eligibility;
+  // Fault-injection hook for reload tests: makes activation fail.
+  bool fail_on_install = false;
+};
+
+struct ComponentRecord {
+  std::string id;
+  std::optional<runtime::FiberId> fiber_id;
+  bool installed = false;
+  bool running = false;
+  bool eligible_for_reload = true;
+  std::string downgrade_reason;
+  std::string last_error;
+};
+
+struct ReconcilePlan {
+  std::vector<std::string> to_start;
+  std::vector<std::string> to_stop;
+  std::vector<std::string> unchanged;
+  bool empty() const {
+    return to_start.empty() && to_stop.empty();
+  }
+};
+
+struct ReconcileOutcome {
+  bool ok = false;
+  std::string code;
+  std::string message;
+  ReconcilePlan plan;
+};
+
+struct ReloadOutcome {
+  bool ok = false;
+  std::string code;
+  std::string message;
+  std::vector<std::string> reloaded;
+  std::vector<std::string> downgraded;
+};
+
+class Reconciler {
+ public:
+  Reconciler(runtime::Runtime& runtime, ContributionRegistry& contributions,
+             ResourceRegistry& resources)
+      : runtime_(runtime), contributions_(contributions), resources_(resources) {}
+
+  ReconcileOutcome define_component(ComponentSpec spec);
+  ReconcileOutcome start_component(const std::string& id);
+  ReconcileOutcome stop_component(const std::string& id);
+  bool is_installed(const std::string& id) const;
+  bool is_running(const std::string& id) const;
+
+  ReconcilePlan plan(const std::vector<std::string>& desired_ids) const;
+  ReconcileOutcome reconcile(const std::vector<std::string>& desired_ids);
+
+  ReloadOutcome reload_all(
+      const std::vector<std::pair<std::string, ComponentSpec>>& new_specs);
+
+  std::optional<ComponentRecord> component(const std::string& id) const;
+  std::vector<ComponentRecord> components() const;
+  std::vector<std::string> started_ids() const { return start_order_; }
+
+  void set_coeffect(std::string key, Value value) {
+    runtime_.set_coeffect(std::move(key), std::move(value));
+    refresh_running();
+  }
+  bool erase_coeffect(const std::string& key) {
+    const bool erased = runtime_.erase_coeffect(key);
+    refresh_running();
+    return erased;
+  }
+
+ private:
+  struct InstallFailure {
+    std::string message;
+  };
+  std::optional<InstallFailure> install_fresh(const std::string& id,
+                                              const ComponentSpec& spec);
+  bool dispose_installed(const std::string& id);
+  void refresh_running();
+  ReconcileOutcome fail_outcome(std::string code, std::string message) const {
+    ReconcileOutcome outcome;
+    outcome.ok = false;
+    outcome.code = std::move(code);
+    outcome.message = std::move(message);
+    return outcome;
+  }
+
+  runtime::Runtime& runtime_;
+  ContributionRegistry& contributions_;
+  ResourceRegistry& resources_;
+  std::map<std::string, ComponentSpec> specs_;
+  std::map<std::string, ComponentRecord> records_;
+  std::vector<std::string> start_order_;
+};
+
+}  // namespace zeta::framework

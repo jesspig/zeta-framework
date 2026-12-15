@@ -1,0 +1,6 @@
+[submodule "libs/zeta-runtime"]
+	path = libs/zeta-runtime
+	url = https://github.com/jesspig/zeta-runtime.git
+[submodule "libs/sqlite"]
+	path = libs/sqlite
+	url = https://github.com/rhuijben/sqlite-amalgamation.git

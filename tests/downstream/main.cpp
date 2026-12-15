@@ -1,0 +1,48 @@
+#include <filesystem>
+#include <iostream>
+
+#include "zeta/framework/host.hpp"
+
+namespace fs = std::filesystem;
+
+int main() {
+  using namespace zeta::framework;
+  const std::vector<std::string> tags = {"windows", "x64"};
+  FrameworkHost host(tags);
+
+  // Install layout: the plugin library sits next to its manifest.
+  const auto dir = fs::temp_directory_path() / "zeta-framework-downstream-smoke";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir);
+  const std::string file_name =
+      fs::path(DOWNSTREAM_PLUGIN_PATH).filename().string();
+  fs::copy_file(DOWNSTREAM_PLUGIN_PATH, dir / file_name,
+                fs::copy_options::overwrite_existing, ec);
+  if (ec) {
+    std::cerr << "downstream plugin copy failed\n";
+    return 1;
+  }
+
+  Manifest manifest;
+  manifest.id = "ext.downstream";
+  manifest.libraries.push_back(
+      LibraryVariant{{"windows", "x64"}, file_name, ""});
+  host.loader().register_manifest(manifest, dir.generic_string());
+  auto outcome = host.loader().load_in_process("ext.downstream");
+  if (!outcome.ok) {
+    std::cerr << "downstream load failed: " << outcome.error_code << " "
+              << outcome.message << "\n";
+    return 1;
+  }
+  const auto found = host.contributions().find(
+      ContributionKind::Service, "downstream.echo");
+  if (!found.has_value()) {
+    std::cerr << "downstream contribution missing\n";
+    return 1;
+  }
+  std::cout << "downstream smoke ok: ext.downstream loaded via "
+               "find_package + zeta_add_extension, contribution "
+            << found->name << " owner=" << found->owner_id << "\n";
+  return host.loader().unload("ext.downstream", 1000).ok ? 0 : 1;
+}

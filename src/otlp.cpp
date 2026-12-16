@@ -69,7 +69,9 @@ double retry_after(std::string text) {
 void wait_ready(detail::Socket fd, bool writing, steady_clock::time_point deadline) {
   auto remaining = duration_cast<microseconds>(deadline - steady_clock::now()).count();
   if (remaining <= 0) throw std::runtime_error("TIMEOUT");
-  timeval timeout{static_cast<long>(remaining / 1000000), static_cast<long>(remaining % 1000000)};
+  timeval timeout{};
+  timeout.tv_sec = static_cast<decltype(timeout.tv_sec)>(remaining / 1000000);
+  timeout.tv_usec = static_cast<decltype(timeout.tv_usec)>(remaining % 1000000);
   fd_set set, errors;
   FD_ZERO(&set);
   FD_ZERO(&errors);

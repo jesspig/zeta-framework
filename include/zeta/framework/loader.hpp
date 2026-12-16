@@ -8,10 +8,13 @@
 // Load states (the five): Discovered (registered, not loaded),
 // Loaded (library held, init pending), Active (init completed and
 // serving), Skipped (gate or variant produced no load), Failed
-// (a gate or a load step failed). A record whose in-process init is deferred
-// (low ABI version or unmet init level) stays Loaded with
-// needs_restart set, until raise_init_level (or a newer host) lets
-// init proceed. Lower-level detail lives in LoadRecord::reason.
+// (a gate or a load step failed). A record whose in-process init is
+// deferred by the C++ init-level extension (see
+// docs/translation-alignment.md, F-08) stays Loaded with
+// needs_restart and init_deferred set, until raise_init_level lets
+// init proceed. An ABI version the host does not accept fails with
+// VERSION_MISMATCH instead of deferring. Lower-level detail lives
+// in LoadRecord::reason.
 
 #include <atomic>
 #include <cstdint>
@@ -25,6 +28,7 @@
 
 #include "zeta/framework/contribution.hpp"
 #include "zeta/framework/extension_abi.h"
+#include "zeta/framework/extension_policy.hpp"
 #include "zeta/framework/manifest.hpp"
 
 namespace zeta::framework {
@@ -40,6 +44,8 @@ struct LoadRecord {
   std::optional<LibraryVariant> variant;
   std::string library_path;
   bool needs_restart = false;
+  bool init_deferred = false;
+  bool sandboxed = false;
   bool initialized = false;
   std::uint32_t plugin_abi_version = 0;
   bool abi_via_alias = false;
@@ -51,6 +57,11 @@ struct LoadOutcome {
   std::string error_code;
   std::string message;
 };
+
+// Exact-match ABI acceptance: only the host ABI version is accepted.
+inline bool accepts_extension_abi(std::uint32_t version) {
+  return version == ZETA_HOST_EXTENSION_ABI_VERSION;
+}
 
 struct UnloadOutcome {
   bool ok = false;
@@ -92,7 +103,8 @@ class ExtensionLoader {
   ExtensionLoader(std::vector<std::string> host_tags,
                   std::vector<std::string> host_include = {},
                   std::vector<std::string> host_exclude = {},
-                  std::vector<std::string> allowed_library_dirs = {});
+                  std::vector<std::string> allowed_library_dirs = {},
+                  ExtensionReviewConfig review_policy = {});
   ~ExtensionLoader();
   ExtensionLoader(const ExtensionLoader&) = delete;
   ExtensionLoader& operator=(const ExtensionLoader&) = delete;
@@ -100,6 +112,14 @@ class ExtensionLoader {
   std::vector<LoadRecord> scan_directory(const std::string& dir);
   LoadRecord register_manifest_file(const std::string& path);
   LoadRecord register_manifest(Manifest manifest, std::string manifest_dir);
+  // Deterministic duplicate handling: registering an id that is
+  // already registered (loaded or not) fails without overwriting the
+  // existing record or its diagnostics.
+  LoadOutcome register_manifest_outcome(Manifest manifest,
+                                        std::string manifest_dir);
+
+  void set_review_policy(ExtensionReviewConfig config);
+  ExtensionReviewConfig review_policy() const;
 
   LoadOutcome load_in_process(const std::string& id);
   // Raises the host init level; initializes loaded extensions whose
@@ -143,6 +163,7 @@ class ExtensionLoader {
     ShutdownFn shutdown_fn = nullptr;
     std::uint32_t required_level = 0;
     bool initialized = false;
+    bool closing = false;
   };
 
   static int register_callback(void* ctx, const char* kind, const char* name,
@@ -165,6 +186,7 @@ class ExtensionLoader {
   std::vector<std::string> host_exclude_;
   std::vector<std::string> allowed_dirs_;
   InitLevel host_level_ = InitLevel::Bootstrap;
+  ExtensionReviewConfig policy_;
   ContributionRegistry contributions_;
   std::map<std::string, LoadRecord> records_;
   std::map<std::string, std::shared_ptr<LoadedLibrary>> loaded_;

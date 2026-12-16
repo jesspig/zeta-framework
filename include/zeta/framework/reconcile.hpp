@@ -124,6 +124,10 @@ class Reconciler {
   struct InstallFailure {
     std::string message;
   };
+  // Validates and stores a spec (internal path used by reload,
+  // which replaces specs transactionally). Public define_component
+  // additionally rejects duplicate ids deterministically.
+  ReconcileOutcome store_spec(ComponentSpec spec);
   std::optional<InstallFailure> install_fresh(const std::string& id,
                                               const ComponentSpec& spec);
   bool dispose_installed(const std::string& id);

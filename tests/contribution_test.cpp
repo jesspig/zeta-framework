@@ -105,11 +105,17 @@ int main() {
     if (found) CHECK_EQ(found->owner_id, std::string("ext.wire"));
   }
 
-  // Duplicate (kind, name) replaces in place.
-  CHECK(registry.register_typed(make(ContributionKind::Service, "wire.svc",
+  // Duplicate (kind, name): another owner is rejected; the same
+  // owner replaces its own slot with a fresh generation.
+  CHECK(!registry.register_typed(make(ContributionKind::Service, "wire.svc",
                                      Value::object({{"interface", Value::string("wire.if2")}})))
-            .accepted);
+             .accepted);
   CHECK_EQ(registry.size(), std::size_t{7});
+  auto replaced = registry.register_unchecked(
+      "service", "wire.svc", "{\"interface\":\"wire.if2\"}", "ext.wire");
+  CHECK(replaced.accepted);
+  CHECK(replaced.generation != 0);
+  CHECK(replaced.generation != wire.generation);
   {
     auto found = registry.find(ContributionKind::Service, "wire.svc");
     CHECK(found.has_value());
@@ -120,16 +126,63 @@ int main() {
     }
   }
 
-  // Unregister respects ownership; owner sweep counts removals.
-  // The duplicate registration above replaced the owner with ext.test.
+  // Unregister respects ownership and slot identity: the stale
+  // generation from the first wire registration no longer removes
+  // the replacement; the current generation does.
   CHECK(!registry.unregister("ext.wrong", ContributionKind::Service, "wire.svc"));
-  CHECK(!registry.unregister("ext.wire", ContributionKind::Service, "wire.svc"));
-  CHECK(registry.unregister("ext.test", ContributionKind::Service, "wire.svc"));
+  CHECK(!registry.unregister("ext.test", ContributionKind::Service, "wire.svc"));
+  CHECK(!registry.unregister_slot("ext.wire", ContributionKind::Service,
+                                  "wire.svc", wire.generation));
+  CHECK(registry.unregister_slot("ext.wire", ContributionKind::Service,
+                                 "wire.svc", replaced.generation));
   CHECK_EQ(registry.size(), std::size_t{6});
   CHECK_EQ(registry.unregister_owner("ext.test"), std::size_t{6});
   CHECK_EQ(registry.size(), std::size_t{0});
   CHECK_EQ(registry.unregister_owner("ext.wire"), std::size_t{0});
   CHECK(registry.empty());
+
+  // Irreplaceable entries reject any second registration.
+  {
+    ContributionRegistry locked;
+    auto first = locked.register_typed(make(
+        ContributionKind::Service, "locked.svc",
+        Value::object({{"interface", Value::string("locked.if")},
+                       {"replaceable", Value::boolean(false)}})));
+    CHECK(first.accepted);
+    CHECK(!locked.register_typed(make(
+               ContributionKind::Service, "locked.svc",
+               Value::object({{"interface", Value::string("other.if")}})))
+               .accepted);
+    CHECK_EQ(locked.size(), std::size_t{1});
+    ContributionRegistry required_reg;
+    CHECK(required_reg
+              .register_typed(make(ContributionKind::Service, "req.svc",
+                                   Value::object({{"interface", Value::string("req.if")},
+                                                  {"required", Value::boolean(true)}})))
+              .accepted);
+    CHECK(!required_reg
+               .register_typed(make(ContributionKind::Service, "req.svc",
+                                    Value::object({{"interface", Value::string("req2.if")}})))
+               .accepted);
+  }
+
+  // Limits: per-owner count and payload bytes reject single items.
+  {
+    ContributionRegistry limited;
+    limited.set_limits(EvaluateLimits{2, 1048576});
+    CHECK(limited.register_unchecked("service", "l1", "{\"interface\":\"i1\"}", "owner.l")
+              .accepted);
+    CHECK(limited.register_unchecked("service", "l2", "{\"interface\":\"i2\"}", "owner.l")
+              .accepted);
+    CHECK(!limited.register_unchecked("service", "l3", "{\"interface\":\"i3\"}", "owner.l")
+               .accepted);
+    CHECK_EQ(limited.size(), std::size_t{2});
+    ContributionRegistry tiny;
+    tiny.set_limits(EvaluateLimits{200, 8});
+    CHECK(!tiny.register_unchecked("service", "big",
+                                   "{\"interface\":\"way-too-long-for-limit\"}", "owner.t")
+               .accepted);
+  }
 
   return zftest::finish();
 }

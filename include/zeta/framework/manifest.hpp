@@ -9,6 +9,16 @@
 //               ...]   one entry per build variant
 //   include    ["glob", ...]  id patterns that must match
 //   exclude    ["glob", ...]  id patterns that must not match
+//   capabilities ["...", ...] declared capabilities for the loader
+//              review gate (metadata, not a fifth partition)
+//
+// The four-partition shape and tag-count variant selection have no
+// TS counterpart; they are registered as a C++ extension pending
+// approval in docs/translation-alignment.md (F-05). manifest_version
+// is required and must be 1 (exact-match acceptance). Variant sha256
+// uses the canonical "sha256:<64 lowercase hex>" format; a bare
+// 64-character lowercase hex string is accepted as a documented
+// legacy dual format. Uppercase hex is invalid.
 //
 // Validation is per item: a malformed libraries entry or pattern is
 // dropped with a diagnostic while the rest of the manifest survives.
@@ -56,6 +66,7 @@ struct Manifest {
   std::vector<LibraryVariant> libraries;
   std::vector<std::string> include_patterns;
   std::vector<std::string> exclude_patterns;
+  std::vector<std::string> capabilities;
 };
 
 struct ManifestParseResult {

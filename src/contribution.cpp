@@ -8,13 +8,23 @@ namespace zeta::framework {
 namespace {
 
 RegisterContributionResult reject(std::string message) {
-  return RegisterContributionResult{false, "E-REG-01", std::move(message)};
+  return RegisterContributionResult{false, "E-REG-01", std::move(message), 0};
 }
 
 const Value* required_string(const Value& payload, const char* field) {
   const Value* v = payload.find(field);
   if (v == nullptr || !v->is_string() || v->as_string()->empty()) return nullptr;
   return v;
+}
+
+bool payload_flag(const Value& payload, const char* field, bool expected) {
+  const Value* v = payload.find(field);
+  return v != nullptr && v->is_bool() && (*v->as_bool() == expected);
+}
+
+bool is_irreplaceable(const Contribution& existing) {
+  return payload_flag(existing.payload, "replaceable", false) ||
+         payload_flag(existing.payload, "required", true);
 }
 
 }  // namespace
@@ -98,20 +108,61 @@ RegisterContributionResult validate_contribution(const Contribution& contributio
       }
       break;
   }
-  return RegisterContributionResult{true, "", ""};
+  return RegisterContributionResult{true, "", "", 0};
 }
 
 RegisterContributionResult ContributionRegistry::register_typed(Contribution contribution) {
   auto valid = validate_contribution(contribution);
   if (!valid.accepted) return valid;
+  {
+    auto serialized = runtime::serialize_json(contribution.payload);
+    if (!serialized.ok()) {
+      return reject("contribution payload is not serializable");
+    }
+    const std::lock_guard<std::mutex> lock(mu_);
+    if (serialized.text->size() > limits_.max_payload_bytes) {
+      return reject("contribution payload exceeds max_payload_bytes limit");
+    }
+  }
   const std::lock_guard<std::mutex> lock(mu_);
-  entries_[{contribution.kind, contribution.name}] = std::move(contribution);
-  return RegisterContributionResult{true, "", ""};
+  const auto key = std::make_pair(contribution.kind, contribution.name);
+  auto existing_it = entries_.find(key);
+  const bool replacing = existing_it != entries_.end();
+  if (replacing) {
+    const Contribution& existing = existing_it->second;
+    if (is_irreplaceable(existing)) {
+      return reject("contribution is irreplaceable: " +
+                    std::string(contribution_kind_name(contribution.kind)) +
+                    ":" + contribution.name);
+    }
+    if (existing.owner_id != contribution.owner_id) {
+      return reject("contribution already registered by another owner: " +
+                    std::string(contribution_kind_name(contribution.kind)) +
+                    ":" + contribution.name + " (owner " +
+                    existing.owner_id + ")");
+    }
+  } else {
+    std::size_t owned = 0;
+    for (const auto& entry : entries_) {
+      if (entry.second.owner_id == contribution.owner_id) ++owned;
+    }
+    if (owned >= limits_.max_contributions) {
+      return reject("contribution limit exceeded for owner " +
+                    contribution.owner_id);
+    }
+  }
+  contribution.generation = next_generation_++;
+  const std::uint64_t generation = contribution.generation;
+  entries_[key] = std::move(contribution);
+  return RegisterContributionResult{true, "", "", generation};
 }
 
 RegisterContributionResult ContributionRegistry::register_unchecked(
     std::string_view kind_name, std::string_view name,
     std::string_view payload_json, std::string owner_id) {
+  if (payload_json.size() > limits().max_payload_bytes) {
+    return reject("contribution payload exceeds max_payload_bytes limit");
+  }
   const auto kind = contribution_kind_from_name(kind_name);
   if (!kind.has_value()) {
     return reject("unknown contribution kind: " + std::string(kind_name));
@@ -134,6 +185,20 @@ bool ContributionRegistry::unregister(const std::string& owner_id,
   const std::lock_guard<std::mutex> lock(mu_);
   auto it = entries_.find({kind, name});
   if (it == entries_.end() || it->second.owner_id != owner_id) return false;
+  entries_.erase(it);
+  return true;
+}
+
+bool ContributionRegistry::unregister_slot(const std::string& owner_id,
+                                           ContributionKind kind,
+                                           const std::string& name,
+                                           std::uint64_t generation) {
+  const std::lock_guard<std::mutex> lock(mu_);
+  auto it = entries_.find({kind, name});
+  if (it == entries_.end() || it->second.owner_id != owner_id ||
+      it->second.generation != generation) {
+    return false;
+  }
   entries_.erase(it);
   return true;
 }
@@ -190,6 +255,16 @@ std::vector<Contribution> ContributionRegistry::by_owner(
 std::size_t ContributionRegistry::size() const {
   const std::lock_guard<std::mutex> lock(mu_);
   return entries_.size();
+}
+
+void ContributionRegistry::set_limits(EvaluateLimits limits) {
+  const std::lock_guard<std::mutex> lock(mu_);
+  limits_ = limits;
+}
+
+EvaluateLimits ContributionRegistry::limits() const {
+  const std::lock_guard<std::mutex> lock(mu_);
+  return limits_;
 }
 
 }  // namespace zeta::framework

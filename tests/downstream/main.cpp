@@ -1,6 +1,8 @@
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 
+#include "zeta/framework/digest.hpp"
 #include "zeta/framework/host.hpp"
 
 namespace fs = std::filesystem;
@@ -24,10 +26,18 @@ int main() {
     return 1;
   }
 
+  std::ifstream bytes_in(dir / file_name, std::ios::binary);
+  const std::string plugin_bytes(
+      (std::istreambuf_iterator<char>(bytes_in)),
+      std::istreambuf_iterator<char>());
   Manifest manifest;
   manifest.id = "ext.downstream";
-  manifest.libraries.push_back(
-      LibraryVariant{{"windows", "x64"}, file_name, ""});
+  manifest.libraries.push_back(LibraryVariant{
+      {"windows", "x64"}, file_name,
+      "sha256:" + zeta::framework::sha256_hex(plugin_bytes)});
+  ExtensionReviewConfig trusted;
+  trusted.trusted = true;
+  host.loader().set_review_policy(trusted);
   host.loader().register_manifest(manifest, dir.generic_string());
   auto outcome = host.loader().load_in_process("ext.downstream");
   if (!outcome.ok) {

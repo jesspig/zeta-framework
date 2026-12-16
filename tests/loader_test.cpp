@@ -1,7 +1,10 @@
 #include "test_framework.hpp"
 #include "test_util.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <fstream>
+#include <thread>
 
 #include "zeta/framework/loader.hpp"
 
@@ -12,7 +15,9 @@ namespace {
 
 ExtensionLoader make_loader() {
   const std::vector<std::string> tags = {"windows", "x64"};
-  return ExtensionLoader(tags);
+  ExtensionReviewConfig config;
+  config.trusted = true;
+  return ExtensionLoader(tags, {}, {}, {}, config);
 }
 
 }  // namespace
@@ -73,6 +78,20 @@ int main() {
     CHECK(!loader.load_in_process("ext.unknown").ok);
     CHECK(!loader.unload("ext.good", 10).ok);
     CHECK(!loader.begin_call("ext.good").valid());
+    // Duplicate registration fails deterministically and leaves the
+    // original record untouched.
+    {
+      Manifest dup;
+      dup.id = "ext.good";
+      auto dup_outcome =
+          loader.register_manifest_outcome(dup, scan_dir.string());
+      CHECK(!dup_outcome.ok);
+      CHECK_EQ(dup_outcome.error_code, std::string("E-LOAD-01"));
+      CHECK(dup_outcome.message.find("duplicate") != std::string::npos);
+      if (auto rec = loader.record("ext.good")) {
+        CHECK(rec->state == LoadState::Failed);
+      }
+    }
   }
 
   // Quiet-confirmed unload: an outstanding call token refuses the
@@ -87,6 +106,12 @@ int main() {
     auto loaded = loader.load_in_process("ext.sample");
     CHECK(loaded.ok);
     CHECK(loader.raise_init_level(InitLevel::Ready));
+    {
+      auto duplicate_load = loader.load_in_process("ext.sample");
+      CHECK(!duplicate_load.ok);
+      CHECK(duplicate_load.message.find("PLUGIN_ALREADY_INSTALLED") !=
+            std::string::npos);
+    }
     CHECK_EQ(loader.contributions().by_owner("ext.sample").size(), std::size_t{6});
 
     {
@@ -118,5 +143,48 @@ int main() {
     CHECK(loader.unload("ext.sample", 1000).ok);
   }
 
+  // Unload race regression: begin_call during a pending unload
+  // cannot sneak a new outstanding call past the zero check.
+  {
+    ExtensionLoader loader = make_loader();
+    const auto dir = zftest_util::fresh_dir("zeta-framework-loader-race");
+    const std::string file_name =
+        zftest_util::copy_plugin(SAMPLE_PLUGIN_PATH, dir);
+    const std::string digest = zftest_util::sha256_of_file(dir / file_name);
+    zftest_util::write_manifest(dir, "ext.sample", file_name, digest);
+    loader.register_manifest_file((dir / "manifest.json").string());
+    CHECK(loader.load_in_process("ext.sample").ok);
+    CHECK(loader.raise_init_level(InitLevel::Ready));
+    auto holder = loader.begin_call("ext.sample");
+    CHECK(holder.valid());
+    std::atomic<bool> unload_done{false};
+    std::atomic<bool> unload_ok{false};
+    std::thread unloader([&] {
+      auto result = loader.unload("ext.sample", 5000);
+      unload_ok.store(result.ok);
+      unload_done.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    std::atomic<bool> probe_done{false};
+    std::atomic<bool> probe_valid{true};
+    std::thread probe([&] {
+      auto token = loader.begin_call("ext.sample");
+      probe_valid.store(token.valid());
+      probe_done.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK(!probe_done.load());
+    holder = CallToken{};
+    unloader.join();
+    probe.join();
+    CHECK(unload_done.load());
+    CHECK(unload_ok.load());
+    CHECK(!probe_valid.load());
+    if (auto rec = loader.record("ext.sample")) {
+      CHECK(rec->state == LoadState::Discovered);
+    } else {
+      CHECK(false);
+    }
+  }
   return zftest::finish();
 }

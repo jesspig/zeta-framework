@@ -53,6 +53,12 @@ add_library(zeta_framework
   src/dynamic_library.cpp
   src/reconcile.cpp
   src/observability.cpp
+  src/events.cpp
+  src/context.cpp
+  src/assertions.cpp
+  src/service_plugin.cpp
+  src/extension_policy.cpp
+  src/digest.cpp
   src/resources.cpp
   src/host.cpp
   src/process.cpp

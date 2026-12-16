@@ -90,7 +90,7 @@ int main() {
 
   // Defaults for optional identity fields.
   {
-    auto r = parse_manifest("{\"identity\":{\"id\":\"only-id\"}}");
+    auto r = parse_manifest("{\"manifest_version\":1,\"identity\":{\"id\":\"only-id\"}}");
     CHECK(r.ok());
     if (r.ok()) {
       CHECK_EQ(r.manifest->name, std::string("only-id"));
@@ -99,6 +99,26 @@ int main() {
     }
   }
 
+  // manifest_version is required (exact-match acceptance).
+  CHECK(!parse_manifest("{\"identity\":{\"id\":\"no-version\"}}").ok());
+  // Empty-string tags invalidate their variant; uppercase digest
+  // is invalid under the canonical format.
+  {
+    auto r = parse_manifest(
+        "{\"manifest_version\":1,\"identity\":{\"id\":\"ext.edge\"},"
+        "\"libraries\":["
+        "{\"tags\":[\"\"],\"library\":\"empty-tag.dll\"},"
+        "{\"tags\":[],\"library\":\"upper.dll\","
+        "\"sha256\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"},"
+        "{\"tags\":[],\"library\":\"good.dll\"}]}");
+    CHECK(r.ok());
+    if (r.ok()) {
+      CHECK_EQ(r.manifest->libraries.size(), std::size_t{1});
+      if (!r.manifest->libraries.empty()) {
+        CHECK_EQ(r.manifest->libraries[0].library, std::string("good.dll"));
+      }
+    }
+  }
   const Manifest manifest = sample();
 
   // Variant selection: most tags wins, tie keeps the first declared.

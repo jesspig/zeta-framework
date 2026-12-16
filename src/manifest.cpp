@@ -3,19 +3,14 @@
 #include <algorithm>
 #include <unordered_set>
 
+#include "zeta/framework/extension_policy.hpp"
 #include "zeta/runtime/json.hpp"
 
 namespace zeta::framework {
 namespace {
 
-bool is_hex64(const std::string& text) {
-  if (text.size() != 64) return false;
-  for (char c : text) {
-    const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
-                    (c >= 'A' && c <= 'F');
-    if (!ok) return false;
-  }
-  return true;
+bool is_valid_digest_value(const std::string& text) {
+  return parse_digest_hex(text).has_value();
 }
 
 std::vector<std::string> parse_string_array(const Value* value,
@@ -106,12 +101,14 @@ ManifestParseResult parse_manifest_value(const Value& value) {
     result.error = "manifest must be a JSON object";
     return result;
   }
-  if (const Value* version = value.find("manifest_version")) {
-    auto v = version->as_i64();
+  {
+    const Value* version = value.find("manifest_version");
+    auto v = version != nullptr ? version->as_i64() : std::nullopt;
     if (!v.has_value() || *v != 1) {
       result.error = "unsupported manifest_version";
       result.diagnostics.push_back(ManifestDiagnostic{
-          "manifest_version", "E-LOAD-01", "only manifest_version 1 is supported"});
+          "manifest_version", "E-LOAD-01",
+          "manifest_version is required and only version 1 is accepted"});
       return result;
     }
   }
@@ -183,8 +180,8 @@ ManifestParseResult parse_manifest_value(const Value& value) {
             valid = false;
           } else {
             for (const auto& tag : *tags->as_array()) {
-              if (!tag.is_string()) {
-                drop("tags entries must be strings");
+              if (!tag.is_string() || tag.as_string()->empty()) {
+                drop("tags entries must be non-empty strings");
                 valid = false;
                 break;
               }
@@ -194,8 +191,8 @@ ManifestParseResult parse_manifest_value(const Value& value) {
         }
         if (valid) {
           if (const Value* digest = item.find("sha256")) {
-            if (!digest->is_string() || !is_hex64(*digest->as_string())) {
-              drop("sha256 must be 64 hex characters");
+            if (!digest->is_string() || !is_valid_digest_value(*digest->as_string())) {
+              drop("sha256 must be sha256:<64 lowercase hex> (or bare lowercase hex)");
               valid = false;
             } else {
               variant.sha256 = *digest->as_string();
@@ -212,6 +209,8 @@ ManifestParseResult parse_manifest_value(const Value& value) {
       parse_string_array(value.find("include"), "include", result.diagnostics);
   manifest.exclude_patterns =
       parse_string_array(value.find("exclude"), "exclude", result.diagnostics);
+  manifest.capabilities = parse_string_array(value.find("capabilities"),
+                                             "capabilities", result.diagnostics);
 
   result.manifest = std::move(manifest);
   return result;

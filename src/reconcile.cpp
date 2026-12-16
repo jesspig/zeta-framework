@@ -1,6 +1,7 @@
 #include "zeta/framework/reconcile.hpp"
 
 #include <algorithm>
+#include <memory>
 #include <unordered_set>
 #include <utility>
 

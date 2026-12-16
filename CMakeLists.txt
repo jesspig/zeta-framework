@@ -47,6 +47,11 @@ endif()
 
 add_library(zeta_framework
   src/objects.cpp
+  src/object_jobs.cpp
+  src/object_rollout.cpp
+  src/object_transport.cpp
+  src/object_link.cpp
+  src/object_host.cpp
   src/sha256.cpp
   src/store.cpp
   src/store_sqlite.cpp

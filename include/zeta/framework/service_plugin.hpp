@@ -61,6 +61,47 @@ class TraceService {
   std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
+struct SloSnapshot {
+  std::size_t total = 0, stability_errors = 0;
+  double error_rate = 0;
+};
+struct LatencySnapshot { std::size_t count; double p99; };
+struct CostSnapshot {
+  double live_context_tokens = 0, peak_context_tokens = 0, compaction_count = 0;
+  double estimated_optimized_cost = 0;
+  std::string model = "linear-interpolation arXiv:2611.05306 Appendix B (r=0.20, Opus $25/M, GPT $20/M)；估算模型，非实测账单";
+};
+
+double percentile99(std::vector<double> values);
+std::string runtime_status(double delay_ms);
+std::filesystem::path dump_snapshot(const Value& snapshot);
+
+class TimeToFirstDraw {
+ public:
+  explicit TimeToFirstDraw(std::function<double()> now = {});
+  void mark_draw();
+  std::optional<double> value() const { return elapsed_; }
+ private:
+  std::function<double()> now_;
+  double start_;
+  std::optional<double> elapsed_;
+};
+
+class DevToolsRegistry {
+ public:
+  struct Panel {
+    std::string id, title;
+    void set(std::string key, std::string value) { values_[key] = std::move(value); }
+    TelemetryAttributes entries() const { return values_; }
+   private:
+    TelemetryAttributes values_;
+  };
+  Panel& register_panel(std::string id, std::string title);
+  Panel* get(const std::string& id);
+ private:
+  std::map<std::string, Panel> panels_;
+};
+
 class MetricsService {
  public:
   void inc(const std::string& name, std::int64_t amount = 1);
@@ -68,12 +109,21 @@ class MetricsService {
   std::int64_t counter(const std::string& name) const;
   std::optional<double> last_observation(const std::string& name) const;
   std::map<std::string, std::int64_t> counters() const;
+  void record(const std::string& code, bool affect_stability);
+  SloSnapshot slo() const;
+  std::map<std::string, LatencySnapshot> latency() const;
+  void observe_context(double live, double peak, double compactions);
+  CostSnapshot cost() const;
+  Value snapshot_hud(double delay_ms) const;
   std::map<std::string, double> observations() const;
 
  private:
   struct State {
     mutable std::mutex mu;
     std::map<std::string, std::int64_t> counters;
+    SloSnapshot slo;
+    CostSnapshot cost;
+    std::map<std::string, std::vector<double>> samples;
     std::map<std::string, double> observations;
   };
   std::shared_ptr<State> state_ = std::make_shared<State>();
@@ -92,12 +142,18 @@ class NoopLogService {
 
 class NoopTraceService {
  public:
+  std::string trace_id = "noop";
+  Span span(std::string name, std::optional<std::string> parent = {}) const {
+    return {"noop", std::move(parent), std::move(name)};
+  }
   std::uint64_t start_span(std::string) { return 0; }
   bool end_span(std::uint64_t) { return false; }
 };
 
 class NoopMetricsService {
  public:
+  void increment(const std::string&, double = 1) {}
+  std::map<std::string, double> snapshot() const { return {}; }
   void inc(const std::string&, std::int64_t = 1) {}
   void observe(const std::string&, double) {}
   std::int64_t counter(const std::string&) const { return 0; }
@@ -106,10 +162,20 @@ class NoopMetricsService {
   }
 };
 
+struct ServicePluginOptions {
+  std::optional<std::vector<RedactRule>> redactors;
+  EffectBridge::Handler span_from_effect;
+};
+
 struct ServicePlugin {
   LogService log;
   TraceService trace;
   MetricsService metrics;
+  Context::Disposer install(EffectBridge& bridge, Observability& observability,
+                            const ServicePluginOptions& options = {});
+  bool installed() const { return installed_->load(); }
+ private:
+  std::shared_ptr<std::atomic<bool>> installed_ = std::make_shared<std::atomic<bool>>(false);
 };
 
 struct NoopServices {

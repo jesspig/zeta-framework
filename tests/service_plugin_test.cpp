@@ -88,5 +88,61 @@ int main() {
     CHECK_EQ(observability.log_count(), before);
   }
 
+  {
+    MetricsService metrics;
+    CHECK_EQ(metrics.slo().error_rate, 0);
+    metrics.record("expected", false);
+    metrics.record("internal", true);
+    CHECK_EQ(metrics.slo().error_rate, 0.5);
+    for (int i = 100; i > 0; --i) metrics.observe("reload", i);
+    metrics.observe("reload", -1);
+    CHECK_EQ(metrics.latency().at("reload").p99, 99);
+    CHECK_EQ(metrics.latency().at("reload").count, 100u);
+    metrics.observe_context(64000, 256000, 3);
+    CHECK_EQ(metrics.cost().estimated_optimized_cost, 5.12);
+    CHECK_EQ(runtime_status(100), "high");
+    CHECK_EQ(runtime_status(20), "medium");
+    CHECK_EQ(runtime_status(19), "low");
+    double t = 0;
+    TimeToFirstDraw first([&] { return t += 10; });
+    CHECK(!first.value());
+    first.mark_draw();
+    first.mark_draw();
+    CHECK_EQ(first.value(), 10);
+    DevToolsRegistry panels;
+    panels.register_panel("slo", "SLO").set("rate", "0.5");
+    CHECK_EQ(panels.register_panel("slo", "new").title, "SLO");
+    CHECK_EQ(panels.get("slo")->entries().at("rate"), "0.5");
+    auto file = dump_snapshot(metrics.snapshot_hud(100));
+    CHECK(std::filesystem::file_size(file) > 0);
+    std::filesystem::remove_all(file.parent_path());
+  }
+
+  {
+    EffectBridge bridge;
+    int calls = 0;
+    ServicePluginOptions options;
+    options.span_from_effect = [&](const EffectMeta&) { ++calls; };
+    ServicePlugin plugin;
+    auto stop = plugin.install(bridge, observability, options);
+    auto duplicate = plugin.install(bridge, observability, options);
+    duplicate.dispose();
+    CHECK(plugin.installed());
+    bridge.emit({"effect"});
+    CHECK_EQ(calls, 1);
+    observability.info("svc", "secret=example");
+    CHECK(observability.records().back().message.find("example") == std::string::npos);
+    stop.dispose();
+    stop.dispose();
+    CHECK(!plugin.installed());
+    CHECK_EQ(observability.redact_rule_count(), 0u);
+    bridge.emit({"ignored"});
+    CHECK_EQ(calls, 1);
+    auto noop = create_noop_services();
+    CHECK_EQ(noop.trace.span("child", "parent").span_id, "noop");
+    CHECK_EQ(noop.trace.span("child", "parent").parent_id, "parent");
+    CHECK(noop.metrics.snapshot().empty());
+  }
+
   return zftest::finish();
 }

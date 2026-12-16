@@ -61,6 +61,10 @@ add_library(zeta_framework
   src/dynamic_library.cpp
   src/reconcile.cpp
   src/observability.cpp
+  src/telemetry_spool.cpp
+  src/telemetry_pipeline.cpp
+  src/span_collector.cpp
+  src/otlp.cpp
   src/events.cpp
   src/context.cpp
   src/assertions.cpp

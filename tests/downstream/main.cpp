@@ -2,8 +2,7 @@
 #include <fstream>
 #include <iostream>
 
-#include "zeta/framework/digest.hpp"
-#include "zeta/framework/host.hpp"
+#include "zeta/framework/framework.hpp"
 
 namespace fs = std::filesystem;
 
@@ -11,6 +10,15 @@ int main() {
   using namespace zeta::framework;
   const std::vector<std::string> tags = {"windows", "x64"};
   FrameworkHost host(tags);
+  ComponentRegistry components;
+  auto component = std::make_shared<int>(1);
+  if (!components.add(component) || components.size() != 1) return 1;
+  auto pair = objects::memory_link_pair({.generation = 7});
+  if (pair.second.generation() != 7) return 1;
+  pair.first.close();
+  static_assert(sizeof(objects::Admission) > 0);
+  static_assert(sizeof(objects::JobRunner) > 0);
+  static_assert(sizeof(objects::Rollout) > 0);
 
   // Install layout: the plugin library sits next to its manifest.
   const auto dir = fs::temp_directory_path() / "zeta-framework-downstream-smoke";

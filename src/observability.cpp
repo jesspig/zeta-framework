@@ -112,9 +112,11 @@ ResolveSinkResult resolve_log_sink(const std::string& spec,
       throw std::invalid_argument(
           "otlp sink spec needs a fallback file path: " + spec);
     }
-    return ResolveSinkResult{std::make_shared<FileSink>(fallback_file_path),
-                             "file-fallback",
-                             spec + " fell back to file sink"};
+    OtlpWireOptions options;
+    options.endpoint = spec.substr(otlp_prefix.size());
+    auto sink = resolve_otlp_sink(options, std::make_shared<FileSink>(fallback_file_path));
+    if (sink.mode == "otlp") return {sink.sink, "otlp", {}};
+    return {sink.sink, "file-fallback", "unsupported endpoint fell back to file sink"};
   }
   throw std::invalid_argument("unknown log sink spec: " + spec);
 }
@@ -580,6 +582,31 @@ std::mutex& bridge_mutex() {
   return mu;
 }
 
+EffectMeta to_framework_meta(const runtime::EffectMeta& source) {
+  EffectMeta meta;
+  meta.label = source.label;
+  if (source.run_id) meta.fields.set("runId", Value::string(*source.run_id));
+  if (source.fiber_uid) meta.fields.set("fiberUid", Value::string(*source.fiber_uid));
+  for (const auto& child : source.children) {
+    if (child) meta.children.push_back(to_framework_meta(*child));
+  }
+  return meta;
+}
+
+// Runtime observers are borrowed. A stable adapter keeps concurrent
+// effect emission safe when an installation is replaced or restored.
+class ActiveBridgeObserver final : public runtime::EffectObserver {
+ public:
+  std::optional<std::string> run_id() const override {
+    auto bridge = active_effect_bridge();
+    return bridge ? bridge->run_id : std::nullopt;
+  }
+  void emit(std::shared_ptr<runtime::EffectMeta> meta) override {
+    auto bridge = active_effect_bridge();
+    if (bridge && meta) bridge->emit(to_framework_meta(*meta));
+  }
+};
+
 std::shared_ptr<EffectBridge>& bridge_slot() {
   static std::shared_ptr<EffectBridge> bridge;
   return bridge;
@@ -589,17 +616,15 @@ std::shared_ptr<EffectBridge>& bridge_slot() {
 
 std::function<void()> set_active_effect_bridge(
     std::shared_ptr<EffectBridge> bridge) {
-  std::shared_ptr<EffectBridge> previous;
-  {
-    const std::lock_guard<std::mutex> lock(bridge_mutex());
-    previous = bridge_slot();
-    bridge_slot() = std::move(bridge);
-  }
-  bool armed = true;
-  return [previous, armed]() mutable {
-    if (!armed) return;
-    armed = false;
-    const std::lock_guard<std::mutex> lock(bridge_mutex());
+  static ActiveBridgeObserver adapter;
+  std::lock_guard lock(bridge_mutex());
+  auto previous = std::exchange(bridge_slot(), std::move(bridge));
+  auto restore = runtime::set_active_effect_observer(bridge_slot() ? &adapter : nullptr);
+  auto armed = std::make_shared<std::atomic<bool>>(true);
+  return [previous, restore, armed] {
+    std::lock_guard lock(bridge_mutex());
+    if (!armed->exchange(false)) return;
+    restore();
     bridge_slot() = previous;
   };
 }
@@ -638,6 +663,67 @@ void RedactorPlugin::assert_no_credential_in_labels(
       throw std::runtime_error("CREDENTIAL_IN_LABEL: " + entry.first);
     }
   }
+}
+
+TelemetryAttributes resource_attributes(const ResourceOptions& options) {
+  TelemetryAttributes attrs{{"service.name", options.service_name}};
+  if (options.environment) attrs["deployment.environment.name"] = *options.environment;
+  if (options.client) attrs["opencode.client"] = *options.client;
+  if (options.run_id) attrs["opencode.run"] = *options.run_id;
+  if (options.instance_id) attrs["service.instance.id"] = *options.instance_id;
+  return attrs;
+}
+
+OtlpSpan with_span_dimensions(OtlpSpan span, const SpanDimensions& dims) {
+  if (!dims.plugin_id.empty()) span.attributes["plugin.id"] = dims.plugin_id;
+  if (!dims.fiber_uid.empty()) span.attributes["fiber.uid"] = dims.fiber_uid;
+  if (!dims.tool_name.empty()) span.attributes["gen_ai.tool.name"] = dims.tool_name;
+  if (!dims.tenant_realm.empty()) span.attributes["tenant.realm"] = dims.tenant_realm;
+  return span;
+}
+
+std::vector<OtlpSpan> filter_spans_by_dimension(const std::vector<OtlpSpan>& spans,
+                                               std::string_view dimension, std::string_view value) {
+  static const TelemetryAttributes keys{{"pluginId", "plugin.id"}, {"fiberUid", "fiber.uid"},
+                                        {"toolName", "gen_ai.tool.name"}, {"tenantRealm", "tenant.realm"}};
+  auto key = keys.find(std::string(dimension));
+  std::vector<OtlpSpan> out;
+  if (key != keys.end()) for (const auto& span : spans) {
+    auto it = span.attributes.find(key->second);
+    if (it != span.attributes.end() && it->second == value) out.push_back(span);
+  }
+  return out;
+}
+
+namespace {
+thread_local std::map<const int*, SpanContext> active_contexts;
+}
+
+SpanContextManager::SpanContextManager(std::function<bool()> loader) {
+  try {
+    if (loader && !loader()) diagnostic_ = "SDK unavailable";
+  } catch (const std::exception& ex) {
+    diagnostic_ = std::string("SDK unavailable: ") + ex.what();
+  } catch (...) {
+    diagnostic_ = "SDK unavailable";
+  }
+}
+
+std::optional<SpanContext> SpanContextManager::active() const {
+  auto it = active_contexts.find(identity_.get());
+  if (it == active_contexts.end()) return std::nullopt;
+  return it->second;
+}
+
+SpanContextManager::Scope::Scope(const SpanContextManager& owner, std::optional<SpanContext> context)
+    : manager(owner), previous(owner.active()) {
+  if (context && owner.diagnostic_.empty()) active_contexts[owner.identity_.get()] = std::move(*context);
+  else active_contexts.erase(owner.identity_.get());
+}
+
+SpanContextManager::Scope::~Scope() {
+  if (previous) active_contexts[manager.identity_.get()] = std::move(*previous);
+  else active_contexts.erase(manager.identity_.get());
 }
 
 }  // namespace zeta::framework

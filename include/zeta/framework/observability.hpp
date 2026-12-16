@@ -21,7 +21,9 @@
 #include <memory>
 #include <mutex>
 #include <regex>
+#include <set>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -141,8 +143,7 @@ struct ResolveSinkResult {
 
 // Resolves a sink spec: "" or "memory" -> in-memory recorder,
 // "stderr" -> stderr sink, "file:<path>" -> file sink,
-// "otlp:<url>" -> file fallback at fallback_file_path (C++ has no
-// OTLP exporter; the fallback is the observable resolution result).
+// "otlp:<url>" -> async loopback exporter with file fallback.
 // Unknown specs throw std::invalid_argument.
 ResolveSinkResult resolve_log_sink(const std::string& spec,
                                    const std::string& fallback_file_path = "");
@@ -160,6 +161,7 @@ struct LogSinkOptions {
 struct LogSinkResolution {
   std::string mode;  // "otlp" or "file"
   std::shared_ptr<runtime::LogSink> sink;
+  std::function<void()> flush = [] {};
 };
 
 // Endpoint reachability is a conservative URL-shape check (http/https
@@ -258,5 +260,198 @@ class Observability {
   std::map<std::uint64_t, std::uint64_t> facade_to_bus_;
   std::uint64_t next_token_ = 1;
 };
+
+struct SpoolEntry {
+  std::string id;
+  Value value;
+};
+
+int telemetry_spool_lock_port(const std::filesystem::path& path);
+
+class FileTelemetrySpool {
+ public:
+  explicit FileTelemetrySpool(std::filesystem::path path,
+      std::function<std::string()> create_id = {}, int timeout_ms = 5000, int retry_ms = 10);
+  ~FileTelemetrySpool();
+  std::vector<SpoolEntry> load(std::size_t limit = std::size_t(-1),
+                              const std::set<std::string>& exclude = {});
+  SpoolEntry enqueue(Value value);
+  void ack(const std::string& id);
+  void compact();
+  void close();
+
+ private:
+  void acquire();
+  std::filesystem::path path_;
+  std::function<std::string()> create_id_;
+  int timeout_ms_, retry_ms_;
+  std::mutex mu_;
+  bool closed_ = false;
+  std::optional<std::uintptr_t> socket_;
+};
+
+struct ExportResult {
+  bool ok = true;
+  bool retryable = false;
+  std::string error;
+  int status = 0;
+  double retry_after_ms = 0;
+};
+
+struct TelemetryFailure {
+  std::string reason;
+  ExportResult result;
+  SpoolEntry item;
+};
+
+// A synchronous exporter may signal success by returning normally.
+template <class T> class TelemetryExporter {
+ public:
+  TelemetryExporter() = default;
+  template <class F> requires std::is_invocable_v<F&, const T&> &&
+      (!std::is_same_v<std::decay_t<F>, TelemetryExporter>)
+  TelemetryExporter(F fn) {
+    callback_ = [fn = std::move(fn)](const T& item) mutable -> ExportResult {
+      if constexpr (std::is_void_v<std::invoke_result_t<F&, const T&>>) {
+        fn(item);
+        return {};
+      } else {
+        return fn(item);
+      }
+    };
+  }
+  explicit operator bool() const { return static_cast<bool>(callback_); }
+  ExportResult operator()(const T& item) const { return callback_(item); }
+ private:
+  std::function<ExportResult(const T&)> callback_;
+};
+
+struct TelemetryPipelineOptions {
+  TelemetryExporter<std::vector<Value>> exporter;
+  std::size_t max_queue_size = 0, max_batch_size = 0, max_in_flight = 1;
+  std::size_t max_attempts = 4, compact_every_ack = 128;
+  double initial_backoff_ms = 100, max_backoff_ms = 5000;
+  std::function<void(double)> sleep;
+  std::function<double()> random;
+  std::shared_ptr<FileTelemetrySpool> spool;
+  std::function<void(const TelemetryFailure&)> on_failure;
+};
+
+struct TelemetryStats {
+  std::size_t queue_size, in_flight_size, max_in_flight;
+  bool accepting;
+};
+
+class TelemetryPipeline {
+ public:
+  explicit TelemetryPipeline(TelemetryPipelineOptions options);
+  ~TelemetryPipeline();
+  void start();
+  std::size_t recover();
+  bool enqueue(Value value);
+  void flush();
+  void shutdown();
+  TelemetryStats stats() const;
+
+ private:
+  struct State;
+  std::unique_ptr<State> state_;
+};
+
+using TelemetryAttributes = std::map<std::string, std::string>;
+struct ResourceOptions {
+  std::string service_name;
+  std::optional<std::string> environment, client, run_id, instance_id;
+};
+TelemetryAttributes resource_attributes(const ResourceOptions& options);
+
+struct OtlpSpan {
+  std::string trace_id, span_id;
+  std::optional<std::string> parent_span_id;
+  std::string name, start_time_unix_nano, end_time_unix_nano;
+  TelemetryAttributes attributes;
+};
+
+struct SpanDimensions {
+  std::string plugin_id, fiber_uid, tool_name, tenant_realm;
+};
+OtlpSpan with_span_dimensions(OtlpSpan span, const SpanDimensions& dims);
+std::vector<OtlpSpan> filter_spans_by_dimension(const std::vector<OtlpSpan>& spans,
+                                               std::string_view dimension, std::string_view value);
+
+struct SpanContext { std::string trace_id, span_id; };
+
+class SpanContextManager {
+ public:
+  explicit SpanContextManager(std::function<bool()> loader = {});
+  const std::string& diagnostic() const { return diagnostic_; }
+  std::optional<SpanContext> active() const;
+
+  template <class F> decltype(auto) run(SpanContext context, F&& fn) const {
+    Scope scope(*this, std::move(context));
+    return std::invoke(std::forward<F>(fn));
+  }
+
+  // Capture before handing work to a different executor thread.
+  template <class F> auto bind(F fn) const {
+    return [manager = *this, context = active(), fn = std::move(fn)](auto&&... args) mutable -> decltype(auto) {
+      Scope scope(manager, context);
+      return std::invoke(fn, std::forward<decltype(args)>(args)...);
+    };
+  }
+
+ private:
+  struct Scope {
+    const SpanContextManager& manager;
+    std::optional<SpanContext> previous;
+    Scope(const SpanContextManager& owner, std::optional<SpanContext> context);
+    ~Scope();
+  };
+  std::shared_ptr<int> identity_ = std::make_shared<int>();
+  std::string diagnostic_;
+};
+
+Value span_value(const OtlpSpan& span);
+
+struct SpanCollectorOptions {
+  TelemetryExporter<std::vector<OtlpSpan>> exporter;
+  std::shared_ptr<TelemetryPipeline> pipeline;
+  std::size_t max_recorded_spans = 10000, max_pending_batches = 64;
+  std::function<void(const std::string&)> on_export_failure;
+};
+
+class SpanCollector {
+ public:
+  explicit SpanCollector(EffectBridge& bridge, SpanCollectorOptions options = {});
+  ~SpanCollector();
+  SpanCollector(const SpanCollector&) = delete;
+  SpanCollector& operator=(const SpanCollector&) = delete;
+  std::vector<OtlpSpan> spans() const;
+  void flush();
+  void dispose();
+
+ private:
+  struct State;
+  std::shared_ptr<State> state_;
+  std::function<void()> stop_;
+};
+
+struct OtlpWireOptions {
+  std::string endpoint;
+  std::string service_name = "zeta-agent";
+  TelemetryAttributes headers;
+  int timeout_ms = 10000;
+  std::function<void(const ExportResult&)> on_failure;
+  std::function<bool(const std::string&)> allow;
+};
+
+// The native HTTP transport only accepts literal loopback or localhost.
+ExportResult export_otlp_log(const OtlpWireOptions& options, const LogMessage& message);
+ExportResult export_otlp_spans(const OtlpWireOptions& options, const std::vector<OtlpSpan>& spans);
+ExportResult export_otlp_span_batch(const OtlpWireOptions& options, const std::vector<Value>& spans);
+LogSinkResolution resolve_async_log_sink(
+    std::function<ExportResult(const runtime::LogRecord&)> exporter,
+    std::shared_ptr<runtime::LogSink> file);
+LogSinkResolution resolve_otlp_sink(OtlpWireOptions options, std::shared_ptr<runtime::LogSink> file);
 
 }  // namespace zeta::framework

@@ -3,6 +3,14 @@
 
 #include "store_internal.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <ctime>
+#include <exception>
+#include <filesystem>
+#include <iomanip>
+#include <sstream>
+#include <random>
 #include <mutex>
 #include <utility>
 
@@ -341,3 +349,277 @@ StoreResult SqliteStore::migrate_to(std::int32_t target) {
 }
 
 }  // namespace zeta::framework
+
+namespace zeta::framework::objects {
+
+namespace {
+void execute(sqlite3* db, const char* sql) {
+  std::string message;
+  if (!exec_sql(db, sql, message)) throw std::runtime_error(message);
+}
+
+struct Transaction {
+  sqlite3* db;
+  explicit Transaction(sqlite3* conn) : db(conn) { execute(db, "BEGIN IMMEDIATE"); }
+  void commit() { execute(db, "COMMIT"); db = nullptr; }
+  ~Transaction() { if (db) sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr); }
+};
+
+class Query {
+ public:
+  Query(sqlite3* db, const char* sql) : db_(db) {
+    check(sqlite3_prepare_v2(db, sql, -1, &stmt_.handle, nullptr));
+  }
+  Query& bind(int pos, const std::string& s) {
+    check(sqlite3_bind_text64(stmt_.handle, pos, s.data(), s.size(), SQLITE_TRANSIENT, SQLITE_UTF8));
+    return *this;
+  }
+  Query& bind(int pos, std::uint64_t n) {
+    check(sqlite3_bind_int64(stmt_.handle, pos, n));
+    return *this;
+  }
+  bool step() {
+    auto code = sqlite3_step(stmt_.handle);
+    if (code == SQLITE_ROW) return true;
+    if (code != SQLITE_DONE) check(code);
+    return false;
+  }
+  std::string text(int index = 0) const {
+    auto p = sqlite3_column_text(stmt_.handle, index);
+    if (!p) throw std::runtime_error("INVALID_ROW");
+    return {reinterpret_cast<const char*>(p), static_cast<std::size_t>(sqlite3_column_bytes(stmt_.handle, index))};
+  }
+  std::int64_t number() const { return sqlite3_column_int64(stmt_.handle, 0); }
+ private:
+  void check(int rc) const {
+    if (rc != SQLITE_OK) throw std::runtime_error(sqlite3_errmsg(db_));
+  }
+  sqlite3* db_;
+  Stmt stmt_;
+};
+
+std::string iso_date(std::int64_t millis) {
+  using namespace std::chrono;
+  auto instant = sys_time<milliseconds>(milliseconds(millis));
+  auto day = floor<days>(instant);
+  year_month_day date(day);
+  hh_mm_ss time(instant - day);
+  std::ostringstream out;
+  out << std::setfill('0') << std::setw(4) << int(date.year()) << '-'
+      << std::setw(2) << unsigned(date.month()) << '-' << std::setw(2) << unsigned(date.day())
+      << 'T' << std::setw(2) << time.hours().count() << ':' << std::setw(2) << time.minutes().count()
+      << ':' << std::setw(2) << time.seconds().count() << '.' << std::setw(3) << time.subseconds().count() << 'Z';
+  return out.str();
+}
+
+std::string encode(const Value& value) {
+  auto json = runtime::serialize_json(value);
+  if (!json.ok()) throw std::runtime_error("INVALID_JSON");
+  return *json.text;
+}
+
+Value decode(const std::string& text) {
+  auto parsed = runtime::parse_json(text);
+  if (!parsed.ok()) throw std::runtime_error("INVALID_JSON");
+  return std::move(*parsed.value);
+}
+
+std::string payload(const CommitRecord& r) {
+  Value::Array writes;
+  for (auto& w : r.writes) {
+    writes.push_back(Value::object({{"table", Value::string(w.table)},
+        {"version", Value::i64(w.version)}, {"value", w.value}}));
+  }
+  return encode(Value::object({{"id", Value::string(r.id)}, {"seq", Value::i64(r.seq)},
+      {"writes", Value::array(std::move(writes))}, {"createdAt", Value::string(r.created_at)}}));
+}
+
+CommitRecord parse_record(const Value& v) {
+  auto field = [](const Value& obj, const char* key, ValueType type) -> const Value& {
+    auto value = obj.find(key);
+    if (!value || value->type() != type) throw std::runtime_error("INVALID_COMMIT");
+    return *value;
+  };
+  auto number = [&](const Value& obj, const char* key) {
+    auto n = *field(obj, key, ValueType::I64).as_i64();
+    if (n < 0) throw std::runtime_error("INVALID_COMMIT");
+    return static_cast<std::uint64_t>(n);
+  };
+  CommitRecord r{*field(v, "id", ValueType::String).as_string(), number(v, "seq"), {},
+                 *field(v, "createdAt", ValueType::String).as_string()};
+  for (auto& w : *field(v, "writes", ValueType::Array).as_array()) {
+    if (!w.find("value")) throw std::runtime_error("INVALID_COMMIT");
+    r.writes.push_back({*field(w, "table", ValueType::String).as_string(),
+                        number(w, "version"), *w.find("value")});
+  }
+  return r;
+}
+}  // namespace
+
+class SqliteStore::Database final : public detail::Backend {
+ public:
+  explicit Database(const SqliteStoreOptions& options) : owner_(options.owner), now_(options.now) {
+    static std::atomic_uint64_t seed{0};
+    if (owner_.empty()) owner_ = std::to_string(std::random_device{}()) + ":" + std::to_string(++seed);
+    auto parent = std::filesystem::path(options.path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent);
+    sqlite3* raw = nullptr;
+    int rc = sqlite3_open_v2(options.path.c_str(), &raw,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
+    db_.reset(raw);
+    if (rc != SQLITE_OK) throw std::runtime_error(raw ? sqlite3_errmsg(raw) : "OPEN_FAILED");
+    execute(raw,
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;"
+        "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);"
+        "CREATE TABLE IF NOT EXISTS tables(name TEXT PRIMARY KEY,version INTEGER NOT NULL,value TEXT NOT NULL);"
+        "CREATE TABLE IF NOT EXISTS commits(id TEXT PRIMARY KEY,seq INTEGER NOT NULL UNIQUE,"
+        "payload TEXT NOT NULL,created_at TEXT NOT NULL);"
+        "CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,seq INTEGER NOT NULL,payload TEXT NOT NULL,"
+        "status TEXT NOT NULL DEFAULT 'inflight');"
+        "INSERT INTO meta(key,value) VALUES('version','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value;");
+  }
+
+  void install(const std::string& name, Value initial) override {
+    std::lock_guard lock(mu_);
+    Query q(conn(), "INSERT INTO tables(name,version,value) VALUES(?,0,?) ON CONFLICT(name) DO NOTHING");
+    q.bind(1, name).bind(2, encode(initial)).step();
+  }
+
+  CommitWriteView row(const std::string& name) const override {
+    std::lock_guard lock(mu_);
+    Query q(conn(), "SELECT version,value FROM tables WHERE name=?");
+    if (!q.bind(1, name).step()) throw std::runtime_error("UNKNOWN_TABLE");
+    if (q.number() < 0) throw std::runtime_error("INVALID_VERSION");
+    return {name, static_cast<std::uint64_t>(q.number()), decode(q.text(1))};
+  }
+
+  void publish(const Writes& writes, const StoreFaults& hooks) override {
+    using namespace std::chrono;
+    auto now = now_ ? now_() : duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+    std::unique_lock lock(mu_);
+    auto db = conn();
+    std::uint64_t seq;
+    {
+      Query q(db, "SELECT COALESCE(MAX(seq),0) FROM commits");
+      q.step();
+      seq = static_cast<std::uint64_t>(q.number()) + 1;
+    }
+    auto id = std::to_string(seq) + ":" + owner_ + ":" + std::to_string(++id_seed_);
+    auto timestamp = iso_date(now);
+    auto json = payload({id, seq, writes, timestamp});
+    {
+      Transaction intent(db);
+      Query(db, "INSERT INTO outbox(id,seq,payload) VALUES(?,?,?)")
+          .bind(1, id).bind(2, seq).bind(3, json).step();
+      intent.commit();
+    }
+    lock.unlock();
+    if (hooks.before_commit) hooks.before_commit(writes);
+    lock.lock();
+    {
+      Transaction group(db);
+      if (hooks.during_commit) {
+        std::exception_ptr failure;
+        lock.unlock();
+        try { hooks.during_commit(writes); }
+        catch (...) { failure = std::current_exception(); }
+        lock.lock();
+        if (failure) std::rethrow_exception(failure);
+      }
+      for (auto& w : writes) {
+        Query(db, "INSERT INTO tables(name,version,value) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE "
+                  "SET version=excluded.version,value=excluded.value")
+            .bind(1, w.table).bind(2, w.version).bind(3, encode(w.value)).step();
+      }
+      Query(db, "INSERT INTO commits(id,seq,payload,created_at) VALUES(?,?,?,?)")
+          .bind(1, id).bind(2, seq).bind(3, json).bind(4, timestamp).step();
+      group.commit();
+    }
+    lock.unlock();
+    if (hooks.after_commit) hooks.after_commit(writes);
+    lock.lock();
+    Query(db, "DELETE FROM outbox WHERE id=?").bind(1, id).step();
+  }
+
+  void close() override {
+    std::lock_guard lock(mu_);
+    db_.reset();
+  }
+
+  Value pragma(std::string_view name) const {
+    std::lock_guard lock(mu_);
+    const char* sql;
+    if (name == "journal_mode") sql = "PRAGMA journal_mode";
+    else if (name == "synchronous") sql = "PRAGMA synchronous";
+    else if (name == "busy_timeout") sql = "PRAGMA busy_timeout";
+    else if (name == "user_version") sql = "PRAGMA user_version";
+    else throw std::runtime_error("PRAGMA_NOT_ALLOWED: " + std::string(name));
+    Query q(conn(), sql);
+    q.step();
+    return name == "journal_mode" ? Value::string(q.text()) : Value::i64(q.number());
+  }
+
+  std::string state() const {
+    std::lock_guard lock(mu_);
+    return Query(conn(), "SELECT 1 FROM outbox WHERE status='inflight' LIMIT 1").step()
+        ? "unknown-outcome" : "ready";
+  }
+
+  std::vector<CommitRecord> records(bool pending) const {
+    std::lock_guard lock(mu_);
+    Query q(conn(), pending ? "SELECT payload FROM outbox WHERE status='inflight' ORDER BY seq"
+                            : "SELECT payload FROM commits ORDER BY seq");
+    std::vector<CommitRecord> out;
+    while (q.step()) out.push_back(parse_record(decode(q.text())));
+    return out;
+  }
+
+  RecoveryReport recover() {
+    std::lock_guard lock(mu_);
+    Transaction tx(conn());
+    RecoveryReport report;
+    Query q(conn(), "SELECT id,EXISTS(SELECT 1 FROM commits WHERE commits.id=outbox.id) "
+                    "FROM outbox WHERE status='inflight'");
+    while (q.step()) {
+      auto& ids = q.text(1) == "1" ? report.committed : report.retryable;
+      ids.push_back(q.text());
+    }
+    execute(conn(), "DELETE FROM outbox WHERE status='inflight'");
+    tx.commit();
+    report.state = state();
+    return report;
+  }
+
+  void checkpoint() {
+    std::lock_guard lock(mu_);
+    execute(conn(), "PRAGMA wal_checkpoint(TRUNCATE)");
+  }
+
+ private:
+  sqlite3* conn() const {
+    if (!db_) throw std::runtime_error("STORE_CLOSED");
+    return db_.get();
+  }
+  std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> db_{nullptr, sqlite3_close_v2};
+  mutable std::recursive_mutex mu_;
+  std::string owner_;
+  std::function<std::int64_t()> now_;
+  std::uint64_t id_seed_ = 0;
+};
+
+SqliteStore::SqliteStore(SqliteStoreOptions options)
+    : Store(std::make_unique<Database>(options), std::move(options.faults)) {}
+
+SqliteStore::Database& SqliteStore::db() const { return static_cast<Database&>(backend()); }
+Value SqliteStore::pragma(std::string_view name) const { return db().pragma(name); }
+std::string SqliteStore::state() const { return db().state(); }
+std::vector<CommitRecord> SqliteStore::commits() const { return db().records(false); }
+std::vector<CommitRecord> SqliteStore::pending() const { return db().records(true); }
+RecoveryReport SqliteStore::recover() { return db().recover(); }
+void SqliteStore::checkpoint() { db().checkpoint(); }
+
+std::unique_ptr<SqliteStore> open_sqlite_store(SqliteStoreOptions options) {
+  return std::make_unique<SqliteStore>(std::move(options));
+}
+
+}  // namespace zeta::framework::objects

@@ -264,5 +264,57 @@ int main() {
     CHECK(!(contract == same));
   }
 
+  {
+    auto c = objects::define_contract({"example.greeter", "2.0",
+        Value::object({{"level", Value::i64(1)}, {"language", Value::string("zh")}}),
+        Value::object({{"greet", Value::string("method")}}), {{"1.0", "2.0"}}});
+    CHECK_EQ(c.fingerprint(), "4d71798e");
+    CHECK_EQ(objects::hash_value(Value::object({{"🚀", Value::i64(1)}, {"中", Value::i64(2)},
+                                                {"\ue000", Value::i64(3)}})), "dbb01a4b");
+    CHECK_EQ(objects::hash_value(Value::array({Value::f64(1e-7), Value::f64(1e-6),
+        Value::f64(1e20), Value::f64(1e21), Value::f64(-0.)})), "d7dfe4f3");
+    auto newer = objects::evolve_contract(c, {"3.0"});
+    CHECK_EQ(objects::accept_version(newer, "1.0"), "3.0");
+    CHECK_EQ(objects::accept_version(newer, "2.0"), "3.0");
+    CHECK(!objects::is_contract({}));
+    auto rejected = [](auto f, std::string reason) {
+      try { f(); } catch (const objects::ContractError& e) { return e.reason == reason; }
+      return false;
+    };
+    CHECK(rejected([] { objects::assert_contract({}); }, "FORGED_CONTRACT"));
+    CHECK(rejected([&] { objects::accept_version(c, "3.0"); }, "VERSION_MISMATCH"));
+    CHECK(rejected([&] { objects::assert_fingerprint(newer, c.fingerprint()); }, "FINGERPRINT_MISMATCH"));
+  }
+
+  {
+    auto root = Value::object({{"x.y", Value::array({Value::i64(1), Value::i64(2)})}});
+    auto tracker = objects::track(root);
+    tracker.set({"x.y", 1}, Value::i64(7));
+    tracker.erase({"x.y", 0});
+    tracker.erase({"missing"});
+    auto first = objects::prepare(tracker);
+    auto second = objects::prepare(objects::track(root));
+    tracker.replace_root(Value::null());
+    auto patch = objects::adopt(first, 7);
+    CHECK(second.stale() && !first.stale());
+    CHECK_EQ(patch.ops().size(), 3u);
+    auto initial = objects::baseline(root, {.generation = 7});
+    auto updated = initial.apply(patch);
+    CHECK_EQ(updated.value(), Value::object({{"x.y", Value::array({Value::i64(7)})}}));
+    CHECK_EQ(updated.seq(), patch.seq());
+    CHECK_EQ(initial.value(), root);
+    auto fails = [](auto f, std::string reason) {
+      try { f(); } catch (const std::runtime_error& e) { return e.what() == reason; }
+      return false;
+    };
+    CHECK(fails([&] { updated.apply(patch); }, "SEQ"));
+    CHECK(fails([&] { objects::baseline(Value{}).apply(patch); }, "FINGERPRINT"));
+    CHECK(fails([&] { initial.apply(patch, 8); }, "GENERATION"));
+    CHECK(fails([&] { initial.apply({}); }, "INVALID_DELTA"));
+    for (auto key : {"__proto__", "constructor", "prototype"})
+      CHECK(fails([&] { tracker.erase({"safe", key}); }, "UNSAFE_PATH"));
+    CHECK(objects::apply_immutable(root, objects::adopt(objects::prepare(tracker))).is_null());
+  }
+
   return zftest::finish();
 }

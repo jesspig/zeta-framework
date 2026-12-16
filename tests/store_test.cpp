@@ -1,5 +1,6 @@
 #include "test_framework.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -252,5 +253,123 @@ int main() {
 
   std::error_code ec;
   std::filesystem::remove(db_path, ec);
+  {
+    auto store = objects::open_store();
+    auto table = store->define_table("counter", Value::i64(0));
+    std::promise<void> release;
+    auto gate = release.get_future();
+    auto first = store->transact_async([&](objects::CommitContext& tx) {
+      tx.write(table, Value::i64(1));
+      gate.wait();
+      return tx.write(table, Value::i64(2));
+    });
+    auto second = store->commit_async(table, Value::i64(3));
+    CHECK_EQ(store->version(table), 0u);
+    release.set_value();
+    CHECK_EQ(first.get(), 2u);
+    CHECK_EQ(second.get(), 3u);
+    CHECK_EQ(store->read(table), Value::i64(3));
+    std::future<std::uint64_t> nested;
+    store->transact([&](objects::CommitContext& tx) {
+      nested = store->commit_async(table, Value::i64(5));
+      tx.write(table, Value::i64(4));
+    });
+    CHECK_EQ(nested.get(), 5u);
+    store->close();
+    store->close();
+    CHECK(store->closed());
+    try { store->commit(table, {}); CHECK(false); }
+    catch (const std::runtime_error& e) { CHECK_EQ(std::string(e.what()), "STORE_CLOSED"); }
+  }
+
+  {
+    auto s = objects::open_store();
+    auto a = objects::open_document(*s, objects::define_document({"a", sample_doc("one", 1).body}));
+    auto b = objects::open_document(*s, objects::define_document({"b", Value::i64(0)}));
+    objects::transact_documents(*s, [&](auto& tx) {
+      auto& draft = tx.draft(a);
+      CHECK(&draft == &tx.draft(a));
+      std::reverse(draft.as_object_mut()->begin(), draft.as_object_mut()->end());
+    });
+    CHECK_EQ(s->version(a.table()), 0u);
+    objects::transact_documents(*s, [&](auto& tx) {
+      tx.draft(a).set("n", Value::i64(2));
+      tx.put(b, Value::i64(9));
+      CHECK_EQ(tx.get(b), Value::i64(9));
+    });
+    CHECK_EQ(s->version(a.table()), 1u);
+    CHECK_EQ(s->version(b.table()), 1u);
+    objects::transact_documents(*s, [&](auto& tx) { tx.retire(b); tx.abort(); });
+    CHECK_EQ(s->read(b.table()), Value::i64(9));
+    try {
+      objects::transact_documents(*s, [&](auto& tx) { tx.retire(b); throw std::runtime_error("boom"); });
+      CHECK(false);
+    } catch (const std::runtime_error& e) { CHECK_EQ(std::string(e.what()), "boom"); }
+    CHECK_EQ(s->version(b.table()), 1u);
+    objects::transact_documents_async(*s, [&](auto& tx) {
+      return std::async(std::launch::async, [&] { tx.retire(b); });
+    }).get();
+    CHECK(s->read(b.table()).is_null());
+    CHECK_EQ(s->version(b.table()), 2u);
+  }
+
+  for (int phase = 0; phase < 3; ++phase) {
+    auto path = temp_db("zf-recovery-" + std::to_string(phase) + ".sqlite");
+    objects::StoreFaults faults;
+    auto fail = [](const objects::Writes& writes) {
+      if (writes.size() != 2) throw std::runtime_error("partial");
+      throw std::runtime_error("injected");
+    };
+    if (phase == 0) faults.before_commit = fail;
+    if (phase == 1) faults.during_commit = fail;
+    if (phase == 2) faults.after_commit = fail;
+    auto s = objects::open_sqlite_store({path.string(), "writer", [] { return 0; }, faults});
+    CHECK_EQ(s->pragma("journal_mode"), Value::string("wal"));
+    CHECK_EQ(s->pragma("synchronous"), Value::i64(2));
+    CHECK_EQ(s->pragma("busy_timeout"), Value::i64(2000));
+    try { s->pragma("user_version; DELETE FROM tables"); CHECK(false); }
+    catch (const std::runtime_error& e) { CHECK(std::string(e.what()).starts_with("PRAGMA_NOT_ALLOWED")); }
+    auto a = s->define_table("a", Value::i64(0));
+    auto b = s->define_table("b", Value::i64(0));
+    try {
+      s->transact([&](auto& tx) { tx.write(a, Value::i64(100)); tx.write(b, Value::i64(200)); });
+      CHECK(false);
+    } catch (const std::runtime_error& e) { CHECK_EQ(std::string(e.what()), "injected"); }
+    CHECK_EQ(s->state(), "unknown-outcome");
+    s->close();
+    auto reopened = objects::open_sqlite_store({path.string()});
+    auto pending = reopened->pending();
+    CHECK_EQ(pending.size(), 1u);
+    CHECK_EQ(pending.at(0).id, "1:writer:1");
+    CHECK_EQ(pending.at(0).created_at, "1970-01-01T00:00:00.000Z");
+    auto report = reopened->recover();
+    CHECK_EQ(report.committed.size(), phase == 2 ? 1u : 0u);
+    CHECK_EQ(report.retryable.size(), phase == 2 ? 0u : 1u);
+    CHECK_EQ(report.state, "ready");
+    CHECK(reopened->pending().empty());
+    a = reopened->define_table("a", {});
+    b = reopened->define_table("b", {});
+    CHECK_EQ(reopened->read(a), Value::i64(phase == 2 ? 100 : 0));
+    CHECK_EQ(reopened->read(b), Value::i64(phase == 2 ? 200 : 0));
+    CHECK_EQ(reopened->version(b), phase == 2 ? 1u : 0u);
+    reopened->commit(b, Value::i64(4));
+    reopened->checkpoint();
+    CHECK_EQ(reopened->commits().back().seq, phase == 2 ? 2u : 1u);
+    reopened->close();
+    std::filesystem::remove(path);
+  }
+
+  {
+    objects::StoreFaults faults;
+    faults.during_commit = [](const objects::Writes&) {
+      return std::async(std::launch::deferred, [] { throw std::runtime_error("async-fault"); });
+    };
+    auto store = objects::open_store(faults);
+    auto table = store->define_table("async", Value{});
+    try { store->commit(table, Value::i64(1)); CHECK(false); }
+    catch (const std::runtime_error& e) { CHECK_EQ(std::string(e.what()), "async-fault"); }
+    CHECK_EQ(store->version(table), 0u);
+  }
+
   return zftest::finish();
 }

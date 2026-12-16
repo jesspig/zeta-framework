@@ -1,6 +1,10 @@
 #include "zeta/framework/store.hpp"
 
 #include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <set>
+#include <thread>
 #include <utility>
 
 #include "sha256.hpp"
@@ -193,3 +197,243 @@ StoreResult restore_store(IStore& store, std::string_view json, bool replace_all
 }
 
 }  // namespace zeta::framework
+
+namespace zeta::framework::objects {
+
+namespace {
+class MemoryBackend final : public detail::Backend {
+ public:
+  void install(const std::string& key, Value initial) override {
+    std::lock_guard lock(mu_);
+    rows_.emplace(key, CommitWriteView{key, 0, std::move(initial)});
+  }
+  CommitWriteView row(const std::string& key) const override {
+    std::lock_guard lock(mu_);
+    return rows_.at(key);
+  }
+  void publish(const Writes& writes, const StoreFaults& hooks) override {
+    if (hooks.before_commit) hooks.before_commit(writes);
+    if (hooks.during_commit) hooks.during_commit(writes);
+    auto copy = writes;
+    {
+      std::lock_guard lock(mu_);
+      for (auto& w : copy) rows_.at(w.table) = std::move(w);
+    }
+    if (hooks.after_commit) hooks.after_commit(writes);
+  }
+ private:
+  mutable std::mutex mu_;
+  std::map<std::string, CommitWriteView> rows_;
+};
+}  // namespace
+
+struct Store::Impl {
+  std::unique_ptr<detail::Backend> backend;
+  StoreFaults hooks;
+  std::shared_ptr<const int> identity = std::make_shared<const int>(0);
+  std::set<std::string> names;
+  std::mutex mu;
+  std::condition_variable ready;
+  std::deque<std::function<void()>> queue;
+  bool closed = false;
+  std::shared_future<void> closing;
+  std::thread worker;
+
+  void drain() {
+    std::unique_lock lock(mu);
+    while (!closed) {
+      ready.wait(lock, [&] { return !queue.empty(); });
+      auto task = std::move(queue.front());
+      queue.pop_front();
+      lock.unlock();
+      task();
+      task = {};
+      lock.lock();
+    }
+  }
+};
+
+Store::Store(std::unique_ptr<detail::Backend> backend, StoreFaults faults)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->backend = std::move(backend);
+  impl_->hooks = std::move(faults);
+  impl_->worker = std::thread([this] { impl_->drain(); });
+}
+
+Store::~Store() {
+  close_async().wait();
+  impl_->worker.join();
+}
+
+std::unique_ptr<Store> open_store(StoreFaults faults) {
+  return std::make_unique<Store>(std::make_unique<MemoryBackend>(), std::move(faults));
+}
+
+void Store::check_sync() const {
+  if (std::this_thread::get_id() == impl_->worker.get_id())
+    throw std::runtime_error("SINGLE_WRITER_VIOLATION");
+}
+
+void Store::enqueue(std::function<void()> work) {
+  std::lock_guard lock(impl_->mu);
+  if (impl_->closing.valid()) throw std::runtime_error("STORE_CLOSED");
+  impl_->queue.push_back(std::move(work));
+  impl_->ready.notify_one();
+}
+
+bool Store::closed() const {
+  std::lock_guard lock(impl_->mu);
+  return impl_->closed;
+}
+
+std::shared_future<void> Store::close_async() {
+  std::lock_guard lock(impl_->mu);
+  if (!impl_->closing.valid()) {
+    auto task = std::make_shared<std::packaged_task<void()>>([this] {
+      {
+        std::lock_guard guard(impl_->mu);
+        impl_->closed = true;
+      }
+      impl_->backend->close();
+    });
+    impl_->closing = task->get_future().share();
+    impl_->queue.push_back([task] { (*task)(); });
+    impl_->ready.notify_one();
+  }
+  return impl_->closing;
+}
+
+void Store::close() { check_sync(); close_async().get(); }
+
+Table Store::define_table(std::string name, Value initial) {
+  Table table;
+  {
+    std::lock_guard lock(impl_->mu);
+    if (impl_->closing.valid()) throw std::runtime_error("STORE_CLOSED");
+    if (!impl_->names.insert(name).second) throw std::runtime_error("TABLE_EXISTS: " + name);
+  }
+  impl_->backend->install(name, std::move(initial));
+  table.name_ = std::move(name);
+  table.owner_ = impl_->identity;
+  return table;
+}
+
+void Store::check_table(const Table& table) const {
+  if (!table.owner_) throw std::runtime_error("INVALID_TABLE");
+  if (table.owner_ != impl_->identity) throw std::runtime_error("UNKNOWN_TABLE");
+}
+
+Value Store::read(const Table& table) const {
+  check_table(table);
+  return impl_->backend->row(table.name()).value;
+}
+
+std::uint64_t Store::version(const Table& table) const {
+  check_table(table);
+  return impl_->backend->row(table.name()).version;
+}
+
+void Store::flush(CommitContext& tx) {
+  if (!tx.staged_.empty()) impl_->backend->publish(tx.staged_, impl_->hooks);
+}
+
+std::future<std::uint64_t> Store::commit_async(Table table, Value value) {
+  check_table(table);
+  return transact_async([table = std::move(table), value = std::move(value)](CommitContext& tx) mutable {
+    return tx.write(table, std::move(value));
+  });
+}
+
+std::uint64_t Store::commit(Table table, Value value) {
+  check_sync();
+  return commit_async(std::move(table), std::move(value)).get();
+}
+
+Value CommitContext::read(const Table& table) const {
+  store_.check_table(table);
+  for (auto& w : staged_) if (w.table == table.name()) return w.value;
+  return store_.read(table);
+}
+
+std::uint64_t CommitContext::version(const Table& table) const {
+  store_.check_table(table);
+  for (auto& w : staged_) if (w.table == table.name()) return w.version;
+  return store_.version(table);
+}
+
+std::uint64_t CommitContext::write(const Table& table, Value value) {
+  store_.check_table(table);
+  for (auto& w : staged_) {
+    if (w.table == table.name()) {
+      w.value = std::move(value);
+      return ++w.version;
+    }
+  }
+  staged_.push_back({table.name(), store_.version(table) + 1, std::move(value)});
+  return staged_.back().version;
+}
+
+DocumentDef define_document(DocumentSpec spec) {
+  DocumentDef def;
+  def.spec_ = std::make_shared<const DocumentSpec>(std::move(spec));
+  return def;
+}
+
+const DocumentSpec& DocumentDef::spec() const {
+  if (!spec_) throw std::runtime_error("FORGED_DOCUMENT_DEF");
+  return *spec_;
+}
+
+DocumentHandle open_document(Store& store, DocumentDef def) {
+  DocumentHandle h;
+  h.table_ = store.define_table("document:" + def.spec().name, def.spec().initial);
+  h.definition_ = std::move(def);
+  return h;
+}
+
+const Table& DocumentHandle::table() const {
+  if (table_.name().empty()) throw std::runtime_error("INVALID_DOCUMENT_HANDLE");
+  return table_;
+}
+
+Tx::Entry& Tx::entry(const DocumentHandle& h) {
+  auto& table = h.table();
+  if (aborted_) throw std::runtime_error("TX_ABORTED");
+  for (auto& e : drafts_) {
+    if (e.table.owner_ == table.owner_ && e.table.name() == table.name()) return e;
+  }
+  auto base = ctx_.read(table);
+  return drafts_.emplace_back(Entry{table, base, base});
+}
+
+Value& Tx::draft(const DocumentHandle& h) { return entry(h).current; }
+
+void Tx::put(const DocumentHandle& h, Value value) {
+  auto& e = entry(h);
+  e.current = std::move(value);
+  e.retired = false;
+}
+
+void Tx::retire(const DocumentHandle& h) { entry(h).retired = true; }
+
+Value Tx::get(const DocumentHandle& h) const {
+  auto& table = h.table();
+  for (auto& e : drafts_) {
+    if (e.table.owner_ == table.owner_ && e.table.name() == table.name())
+      return e.retired ? Value::null() : e.current;
+  }
+  return ctx_.read(table);
+}
+
+void Tx::stage() {
+  if (aborted_) return;
+  for (auto& e : drafts_) {
+    if (e.retired) e.current = Value::null();
+    if (canonical_string(e.base) != canonical_string(e.current))
+      ctx_.write(e.table, std::move(e.current));
+  }
+}
+
+detail::Backend& Store::backend() const { return *impl_->backend; }
+
+}  // namespace zeta::framework::objects

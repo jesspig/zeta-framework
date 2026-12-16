@@ -5,6 +5,11 @@ include(CTest)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
+# Contract fingerprints depend on UTF-8 bytes regardless of the host code page.
+if(MSVC)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+endif()
+
 option(ZETA_FRAMEWORK_BUILD_TESTS "Build zeta-framework tests" ON)
 option(ZETA_FRAMEWORK_SANITIZERS "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 

@@ -1,5 +1,11 @@
 #include "zeta/framework/objects.hpp"
 
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <cstdio>
+#include <atomic>
+#include <mutex>
 #include <utility>
 
 #include "zeta/runtime/json.hpp"
@@ -503,3 +509,261 @@ DeltaParseResult delta_from_json(std::string_view text) {
 }
 
 }  // namespace zeta::framework
+
+namespace zeta::framework::objects {
+
+namespace {
+// ECMAScript sorts strings and hashes text by UTF-16 code units.
+std::u16string utf16(std::string_view text) {
+  std::u16string out;
+  for (std::size_t i = 0; i < text.size();) {
+    unsigned c = static_cast<unsigned char>(text[i++]);
+    if (c < 128) { out.push_back(c); continue; }
+    int count = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+    if (c < 0xc2 || c > 0xf4) throw std::invalid_argument("INVALID_UTF8");
+    c &= 0x3f >> count;
+    while (count--) {
+      if (i == text.size() || (text[i] & 0xc0) != 0x80) throw std::invalid_argument("INVALID_UTF8");
+      c = (c << 6) | (text[i++] & 63);
+    }
+    if (c >= 0x10000) {
+      c -= 0x10000;
+      out.push_back(0xd800 + (c >> 10));
+      c = 0xdc00 + (c & 1023);
+    }
+    out.push_back(c);
+  }
+  return out;
+}
+
+std::string number_text(double n) {
+  if (!std::isfinite(n)) return "null";
+  if (n == 0) return "0";
+  char buf[64];
+  auto end = std::to_chars(buf, buf + sizeof(buf), n, std::chars_format::scientific).ptr;
+  std::string s(buf, end);
+  auto e = s.find('e');
+  int exp = std::stoi(s.substr(e + 1));
+  s.resize(e);
+  if (exp < -6 || exp >= 21) return s + (exp < 0 ? "e" : "e+") + std::to_string(exp);
+  std::string sign = n < 0 ? "-" : "";
+  s.erase(0, sign.size());
+  if (s.size() > 1) s.erase(1, 1);
+  if (exp < 0) return sign + "0." + std::string(-exp - 1, '0') + s;
+  auto point = static_cast<std::size_t>(exp + 1);
+  if (point < s.size()) s.insert(point, ".");
+  else s.resize(point, '0');
+  return sign + s;
+}
+}  // namespace
+
+std::string canonical_string(const Value& v) {
+  if (auto obj = v.as_object()) {
+    std::map<std::u16string, const Value::Object::value_type*> keys;
+    for (auto& item : *obj) keys[utf16(item.first)] = &item;
+    std::string out = "{";
+    for (auto& [_, item] : keys) {
+      if (out.size() > 1) out += ",";
+      out += canonical_string(Value::string(item->first)) + ":" + canonical_string(item->second);
+    }
+    return out + "}";
+  }
+  if (auto arr = v.as_array()) {
+    std::string out = "[";
+    for (auto& item : *arr) {
+      if (out.size() > 1) out += ",";
+      out += canonical_string(item);
+    }
+    return out + "]";
+  }
+  if (auto d = v.as_f64()) return number_text(*d);
+  if (auto i = v.as_i64()) return number_text(static_cast<double>(*i));
+  if (auto u = v.as_u64()) return number_text(static_cast<double>(*u));
+  auto text = runtime::serialize_json(v);
+  if (!text.ok()) throw std::invalid_argument("INVALID_JSON");
+  return *text.text;
+}
+
+std::string hash_value(const Value& value) {
+  std::uint32_t hash = 0x811c9dc5;
+  for (auto unit : utf16(canonical_string(value))) hash = (hash ^ unit) * 0x01000193u;
+  char hex[9];
+  std::snprintf(hex, sizeof(hex), "%08x", static_cast<unsigned>(hash));
+  return hex;
+}
+
+std::string compute_fingerprint(const ContractSpec& s) {
+  return hash_value(Value::object({{"name", Value::string(s.name)}, {"version", Value::string(s.version)},
+                                   {"params", s.params}, {"members", s.members}}));
+}
+
+Contract define_contract(ContractSpec spec) {
+  auto fingerprint = compute_fingerprint(spec);
+  Contract c;
+  c.definition_ = std::make_shared<const Contract::Definition>(std::move(spec), std::move(fingerprint));
+  return c;
+}
+
+bool is_contract(const Contract& c) { return c.definition_ != nullptr; }
+
+void assert_contract(const Contract& c) {
+  if (!is_contract(c)) throw ContractError("FORGED_CONTRACT");
+}
+
+const ContractSpec& Contract::spec() const {
+  assert_contract(*this);
+  return definition_->spec;
+}
+
+const std::string& Contract::fingerprint() const {
+  assert_contract(*this);
+  return definition_->fingerprint;
+}
+
+void assert_fingerprint(const Contract& c, std::string_view expected) {
+  if (c.fingerprint() != expected) throw ContractError("FINGERPRINT_MISMATCH");
+}
+
+std::string accept_version(const Contract& c, const std::string& offered) {
+  auto it = c.accepts().find(offered);
+  if (offered == c.version() || (it != c.accepts().end() && it->second == c.version())) return c.version();
+  throw ContractError("VERSION_MISMATCH");
+}
+
+Contract evolve_contract(const Contract& from, const EvolutionSpec& s) {
+  assert_contract(from);
+  if (s.version.empty()) throw ContractError("VERSION_MISMATCH");
+  auto versions = from.accepts();
+  for (auto& [_, target] : versions) if (target == from.version()) target = s.version;
+  versions[from.version()] = s.version;
+  for (auto& [key, target] : s.accepts) versions[key] = target;
+  return define_contract({s.name.value_or(from.name()), s.version, s.params.value_or(from.params()),
+                          s.members.value_or(from.members()), std::move(versions)});
+}
+
+namespace {
+void check_path(const Path& path) {
+  for (auto& part : path) {
+    auto key = std::get_if<std::string>(&part);
+    if (key && (*key == "constructor" || *key == "prototype" || *key == "__proto__"))
+      throw std::runtime_error("UNSAFE_PATH");
+  }
+}
+
+void apply_op(Value& root, const DeltaOp& op) {
+  Value* node = &root;
+  for (auto& part : op.path) {
+    const bool last = &part == &op.path.back();
+    const auto* name = std::get_if<std::string>(&part);
+    std::string key = name ? *name : std::to_string(std::get<std::int64_t>(part));
+    if (auto array = node->as_array_mut()) {
+      std::int64_t index = 0;
+      auto end = key.data() + key.size();
+      auto parsed = std::from_chars(key.data(), end, index);
+      if (last && op.kind == 'd') {
+        if (parsed.ec != std::errc{} || parsed.ptr != end) index = 0;
+        if (index < 0) index = std::max<std::int64_t>(0, index + static_cast<std::int64_t>(array->size()));
+        if (static_cast<std::size_t>(index) < array->size()) array->erase(array->begin() + index);
+        return;
+      }
+      if (parsed.ec != std::errc{} || index < 0 || key != std::to_string(index))
+        throw std::runtime_error("INVALID_ARRAY_INDEX");
+      auto pos = static_cast<std::size_t>(index);
+      if (pos >= array->size()) {
+        // Bound allocation for sparse, untrusted paths in the dense Value representation.
+        if (pos - array->size() > 1000000) throw std::runtime_error("INVALID_ARRAY_INDEX");
+        array->resize(pos + 1);
+      }
+      node = &(*array)[pos];
+    } else {
+      if (!node->is_object()) *node = Value::object({});
+      if (last && op.kind == 'd') { node->erase(key); return; }
+      if (!node->find(key)) node->set(key, {});
+      node = find_mut(node, key);
+    }
+  }
+  *node = op.value;
+}
+
+std::mutex pending_mutex;
+}  // namespace
+
+Tracker track(const Value& base) { return Tracker(base); }
+
+void Tracker::set(Path path, Value value) {
+  check_path(path);
+  ops_.push_back({'s', std::move(path), std::move(value)});
+}
+
+void Tracker::erase(Path path) {
+  check_path(path);
+  ops_.push_back({'d', std::move(path), {}});
+}
+
+void Tracker::replace_root(Value value) { ops_.push_back({'r', {}, std::move(value)}); }
+
+struct PendingDelta::Snapshot {
+  std::uint64_t id;
+  std::string fingerprint;
+  std::vector<DeltaOp> ops;
+  std::atomic_bool stale{false};
+  static inline std::vector<std::weak_ptr<Snapshot>> pending;
+};
+
+const PendingDelta::Snapshot& PendingDelta::snapshot() const {
+  if (!data_) throw std::runtime_error("INVALID_PENDING_DELTA");
+  return *data_;
+}
+
+std::uint64_t PendingDelta::id() const { return snapshot().id; }
+bool PendingDelta::stale() const { return snapshot().stale; }
+const std::string& PendingDelta::base_fingerprint() const { return snapshot().fingerprint; }
+const std::vector<DeltaOp>& PendingDelta::ops() const { return snapshot().ops; }
+
+PendingDelta prepare(const Tracker& tracker) {
+  static std::uint64_t next_id = 0;
+  PendingDelta p;
+  p.data_ = std::make_shared<PendingDelta::Snapshot>();
+  p.data_->ops = tracker.ops();
+  p.data_->fingerprint = tracker.base_fingerprint();
+  std::lock_guard lock(pending_mutex);
+  p.data_->id = ++next_id;
+  auto& all = PendingDelta::Snapshot::pending;
+  std::erase_if(all, [](auto& ref) { return ref.expired(); });
+  all.push_back(p.data_);
+  return p;
+}
+
+Delta adopt(const PendingDelta& p, Generation generation) {
+  static std::uint64_t seq = 0;
+  auto& fingerprint = p.base_fingerprint();
+  std::lock_guard lock(pending_mutex);
+  for (auto& weak : PendingDelta::Snapshot::pending) {
+    if (auto other = weak.lock(); other && other != p.data_ && other->fingerprint == fingerprint)
+      other->stale = true;
+  }
+  Delta delta;
+  delta.pending_ = p;
+  delta.generation_ = generation;
+  delta.seq_ = ++seq;
+  return delta;
+}
+
+Value apply_immutable(Value root, const Delta& delta) {
+  if (!delta.seq()) throw std::runtime_error("INVALID_DELTA");
+  for (auto& op : delta.ops()) apply_op(root, op);
+  return root;
+}
+
+Baseline baseline(Value value, BaselineOptions options) { return Baseline(std::move(value), options); }
+
+Baseline Baseline::apply(const Delta& d, Generation expected) const {
+  if (!d.seq()) throw std::runtime_error("INVALID_DELTA");
+  if (d.seq() <= seq()) throw StaleDeltaError("SEQ");
+  if (d.base_fingerprint() != fingerprint_) throw StaleDeltaError("FINGERPRINT");
+  if (!expected) expected = generation();
+  if (expected && d.generation() != expected) throw StaleDeltaError("GENERATION");
+  return baseline(apply_immutable(value_, d), {d.seq(), generation()});
+}
+
+}  // namespace zeta::framework::objects

@@ -14,6 +14,10 @@
 // object keys; arrays and scalars are replaced as whole values.
 
 #include <cstdint>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <variant>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -211,3 +215,145 @@ DeltaParseResult delta_from_json(std::string_view text);
 DeltaParseResult delta_from_ops(std::vector<DeltaOp> ops);
 
 }  // namespace zeta::framework
+
+namespace zeta::framework::objects {
+
+std::string canonical_string(const Value& value);
+std::string hash_value(const Value& value);
+
+using Versions = std::map<std::string, std::string>;
+struct ContractSpec {
+  std::string name, version;
+  Value params, members;
+  Versions accepts{};
+};
+
+struct EvolutionSpec {
+  std::string version;
+  std::optional<Value> params{}, members{};
+  Versions accepts{};
+  std::optional<std::string> name{};
+};
+
+struct ContractError : std::runtime_error {
+  explicit ContractError(std::string code) : std::runtime_error(code), reason(std::move(code)) {}
+  const std::string kind = "FAILED";
+  const std::string reason;
+};
+
+// Copies retain the same unforgeable, immutable definition.
+class Contract {
+ public:
+  Contract() = default;
+  const std::string& name() const { return spec().name; }
+  const std::string& version() const { return spec().version; }
+  const Value& params() const { return spec().params; }
+  const Value& members() const { return spec().members; }
+  const Versions& accepts() const { return spec().accepts; }
+  const std::string& fingerprint() const;
+
+ private:
+  struct Definition { ContractSpec spec; std::string fingerprint; };
+  std::shared_ptr<const Definition> definition_;
+  const ContractSpec& spec() const;
+  friend Contract define_contract(ContractSpec);
+  friend bool is_contract(const Contract&);
+};
+
+std::string compute_fingerprint(const ContractSpec& spec);
+Contract define_contract(ContractSpec spec);
+bool is_contract(const Contract& contract);
+void assert_contract(const Contract& contract);
+void assert_fingerprint(const Contract& contract, std::string_view expected);
+std::string accept_version(const Contract& contract, const std::string& offered);
+Contract evolve_contract(const Contract& from, const EvolutionSpec& spec);
+
+using PathSegment = std::variant<std::string, std::int64_t>;
+using Path = std::vector<PathSegment>;
+struct DeltaOp {
+  char kind;  // s = set, d = delete, r = replace root
+  Path path;
+  Value value;
+};
+
+class Tracker {
+ public:
+  void set(Path path, Value value);
+  void erase(Path path);
+  void replace_root(Value value);
+  std::size_t changes() const { return ops_.size(); }
+  const std::string& base_fingerprint() const { return fingerprint_; }
+  const std::vector<DeltaOp>& ops() const { return ops_; }
+ private:
+  explicit Tracker(const Value& base) : fingerprint_(hash_value(base)) {}
+  std::string fingerprint_;
+  std::vector<DeltaOp> ops_;
+  friend Tracker track(const Value&);
+};
+
+using Generation = std::optional<std::uint64_t>;
+class Delta;
+class PendingDelta {
+ public:
+  PendingDelta() = default;
+  bool stale() const;
+  std::uint64_t id() const;
+  const std::string& base_fingerprint() const;
+  const std::vector<DeltaOp>& ops() const;
+ private:
+  struct Snapshot;
+  std::shared_ptr<Snapshot> data_;
+  const Snapshot& snapshot() const;
+  friend PendingDelta prepare(const Tracker&);
+  friend Delta adopt(const PendingDelta&, Generation);
+};
+
+class Delta {
+ public:
+  Delta() = default;
+  std::uint64_t seq() const { return seq_; }
+  Generation generation() const { return generation_; }
+  const std::string& base_fingerprint() const { return pending_.base_fingerprint(); }
+  const std::vector<DeltaOp>& ops() const { return pending_.ops(); }
+ private:
+  PendingDelta pending_;
+  std::uint64_t seq_ = 0;
+  Generation generation_;
+  friend Delta adopt(const PendingDelta&, Generation);
+};
+
+Tracker track(const Value& base);
+PendingDelta prepare(const Tracker& tracker);
+Delta adopt(const PendingDelta& pending, Generation generation = {});
+Value apply_immutable(Value root, const Delta& delta);
+
+struct StaleDeltaError : std::runtime_error {
+  explicit StaleDeltaError(std::string code) : std::runtime_error(code), reason(std::move(code)) {}
+  const std::string kind = "STALE";
+  const std::string reason;
+};
+
+struct BaselineOptions {
+  std::uint64_t seq = 0;
+  Generation generation{};
+};
+
+class Baseline {
+ public:
+  const Value& value() const { return value_; }
+  const std::string& fingerprint() const { return fingerprint_; }
+  std::uint64_t seq() const { return options_.seq; }
+  Generation generation() const { return options_.generation; }
+  Baseline apply(const Delta&, Generation expected = {}) const;
+ private:
+  Baseline(Value value, BaselineOptions options)
+      : value_(std::move(value)), fingerprint_(hash_value(value_)), options_(options) {}
+  Value value_;
+  std::string fingerprint_;
+  BaselineOptions options_;
+  friend Baseline baseline(Value, BaselineOptions);
+};
+
+Baseline baseline(Value value, BaselineOptions options = {});
+
+}  // namespace zeta::framework::objects

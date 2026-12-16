@@ -33,9 +33,11 @@ int main() {
                                  {"content", Value::string("host body")}});
   spec.contributions.push_back(skill);
   spec.coeffect_requirements.push_back(
-      zeta::runtime::Requirement::equals("host.enabled", Value::boolean(true)));
+      Requirement::equals("host.enabled", Value::boolean(true)));
   CHECK(host.reconciler().define_component(spec).ok);
   CHECK(host.reconciler().start_component("host.comp").ok);
+  CHECK(!host.reconciler().is_running("host.comp"));
+  host.reconciler().set_coeffect("host.enabled", Value::boolean(false));
   CHECK(!host.reconciler().is_running("host.comp"));
   host.reconciler().set_coeffect("host.enabled", Value::boolean(true));
   CHECK(host.reconciler().is_running("host.comp"));
@@ -46,13 +48,16 @@ int main() {
 
   // Direct runtime coeffect changes are reflected on read (DR-01:
   // activation follows coeffects, not init levels).
-  host.runtime().erase_coeffect("host.enabled");
+  auto fiber = host.runtime().fiber(*host.reconciler().component("host.comp")->fiber_id);
+  auto binding = host.runtime().active_binding(fiber->spec().inject.front(), fiber->realm());
+  CHECK(binding != nullptr);
+  host.runtime().release(binding);
   CHECK(!host.reconciler().is_running("host.comp"));
   CHECK(!host.contributions().find(ContributionKind::Service, "host.svc").has_value());
-  host.runtime().set_coeffect("host.enabled", Value::boolean(true));
+  host.reconciler().set_coeffect("host.enabled", Value::boolean(true));
   CHECK(host.reconciler().is_running("host.comp"));
 
-  // Host-created contexts bind values and mirror to runtime fibers.
+  // Host-created contexts restore local values on disposal.
   {
     auto host_ctx = host.make_context("host-realm");
     auto key = host_ctx.define_key("host.value");

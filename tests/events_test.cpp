@@ -1,5 +1,6 @@
 #include "test_framework.hpp"
 
+#include <future>
 #include <stdexcept>
 
 #include "zeta/framework/events.hpp"
@@ -294,12 +295,17 @@ int main() {
       return std::nullopt;
     }, "a");
     bus.emit("e", Value::null(), "b");
-    const std::vector<std::string> expect_b = {"wild"};
+    const std::vector<std::string> expect_b = {};
     CHECK(seen == expect_b);
     seen.clear();
     bus.emit("e", Value::null(), "a");
-    const std::vector<std::string> expect_a = {"wild", "scope-a"};
+    const std::vector<std::string> expect_a = {"scope-a"};
     CHECK(seen == expect_a);
+    seen.clear();
+    bus.emit("e", Value::null());
+    const std::vector<std::string> all = {"wild", "scope-a"};
+    CHECK(seen == all);
+
     CHECK_EQ(bus.listener_count("e"), std::size_t{2});
     CHECK_EQ(bus.total_listeners(), std::size_t{2});
   }
@@ -330,5 +336,69 @@ int main() {
     CHECK_EQ(std::string(emit_mode_name(EmitMode::Serial)), std::string("serial"));
   }
 
+  {
+    std::vector<std::string> errors;
+    zeta::runtime::EffectHost host("listeners");
+    EventBus bus({[&](const auto& error) { errors.push_back(error.message); },
+                  [&](auto off) { return host.effect([off](auto&) {
+                    return zeta::runtime::Effect::disposer(off);
+                  }); }});
+    std::promise<std::optional<Value>> gate;
+    bus.on_async("event", [&](Value, auto) { return gate.get_future(); });
+    bus.on("event", [](const Value&, const auto&) -> std::optional<Value> {
+      throw std::runtime_error("sync");
+    });
+    bus.emit("event", num(0));
+    CHECK_EQ(errors.size(), 1u);
+    gate.set_exception(std::make_exception_ptr(std::runtime_error("async")));
+    bus.drain();
+    CHECK((errors == std::vector<std::string>{"sync", "async"}));
+    CHECK(!zeta::runtime::unload_host(host));
+    CHECK_EQ(bus.total_listeners(), 0u);
+  }
+  {
+    EventBus bus;
+    std::promise<std::optional<Value>> gate;
+    bus.on_async("parallel", [&](Value, auto) { return gate.get_future(); });
+    bus.on("parallel", [&](const auto&, const auto&) -> std::optional<Value> {
+      gate.set_exception(std::make_exception_ptr(std::runtime_error("one")));
+      throw std::runtime_error("two");
+    });
+    auto result = bus.parallel("parallel", num(1));
+    CHECK_EQ(result.errors.size(), 2u);
+    CHECK_EQ(result.errors.at(0).message, "one");
+    CHECK_EQ(result.errors.at(1).message, "two");
+    bus.on_async("zero", [](Value, auto) {
+      return std::async(std::launch::async, []() -> std::optional<Value> { return num(0); });
+    });
+    CHECK_EQ(bus.serial("zero", num(1)).value, num(0));
+    CHECK(bus.bail("zero", num(1)).bailed);
+  }
+  {
+    auto bus = create_event_bus();
+    auto scope = make_event_scope();
+    int calls = 0;
+    auto detach = bus->on("sync", [&](const Value&) { ++calls; return std::nullopt; },
+                          DispatchOptions{scope});
+    bus->emit("sync", num(1), DispatchOptions{make_event_scope()});
+    CHECK_EQ(calls, 0);
+    bus->emit("sync", num(1), DispatchOptions{scope});
+    CHECK_EQ(calls, 1);
+    bus->parallel("sync", num(1), DispatchOptions{scope});
+    bus->serial("sync", num(1), DispatchOptions{scope});
+    bus->bail("sync", num(1), DispatchOptions{scope});
+    bus->waterfall("sync", num(1), DispatchOptions{scope});
+    CHECK_EQ(calls, 5);
+    detach();
+    bus->emit("sync", num(1));
+    CHECK_EQ(calls, 5);
+    bus->on_async("pipe", [](Value input, auto next) {
+      return std::async(std::launch::async, [input, next]() -> std::optional<Value> {
+        next(num(*input.as_i64() + 1));
+        return num(99);
+      });
+    });
+    CHECK_EQ(bus->waterfall("pipe", num(4)).value, num(5));
+  }
   return zftest::finish();
 }

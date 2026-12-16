@@ -34,7 +34,7 @@ ComponentSpec plain(const std::string& id, std::vector<Contribution> contributio
 std::string fiber_of(Reconciler& rec, const std::string& id) {
   auto record = rec.component(id);
   if (!record || !record->fiber_id.has_value()) return "none";
-  return std::to_string(*record->fiber_id);
+  return *record->fiber_id;
 }
 
 }  // namespace
@@ -66,7 +66,7 @@ int main() {
     auto spec = plain("comp.a", {svc("a.svc", "a.if"),
                                  resource("a-skill", "skills", "A")});
     spec.coeffect_requirements.push_back(
-        zeta::runtime::Requirement::present("feature.a"));
+        Requirement::present("feature.a"));
     CHECK(rec.define_component(spec).ok);
     CHECK(rec.start_component("comp.a").ok);
     CHECK(rec.is_installed("comp.a"));
@@ -145,7 +145,7 @@ int main() {
     Reconciler rec(runtime, contributions, resources);
     auto x_old = plain("x", {svc("x.old", "x.old.if")});
     x_old.coeffect_requirements.push_back(
-        zeta::runtime::Requirement::present("feature.x"));
+        Requirement::present("feature.x"));
     auto y_spec = plain("y", {svc("y.svc", "y.if"),
                               resource("y-theme", "themes", "dark")});
     CHECK(rec.define_component(x_old).ok);
@@ -159,7 +159,7 @@ int main() {
 
     auto x_new = plain("x", {svc("x.new", "x.new.if")});
     x_new.coeffect_requirements.push_back(
-        zeta::runtime::Requirement::present("feature.x"));
+        Requirement::present("feature.x"));
     const std::vector<std::pair<std::string, ComponentSpec>> new_specs = {
         {"x", x_new}, {"y", y_spec}};
     auto outcome = rec.reload_all(new_specs);
@@ -188,7 +188,7 @@ int main() {
     auto x_old = plain("x", {svc("x.old", "x.old.if"),
                              resource("x-res", "prompts", "old prompt")});
     x_old.coeffect_requirements.push_back(
-        zeta::runtime::Requirement::present("feature.x"));
+        Requirement::present("feature.x"));
     auto y_old = plain("y", {svc("y.svc", "y.if")});
     CHECK(rec.define_component(x_old).ok);
     CHECK(rec.define_component(y_old).ok);
@@ -201,7 +201,7 @@ int main() {
 
     auto x_new = plain("x", {svc("x.new", "x.new.if")});
     x_new.coeffect_requirements.push_back(
-        zeta::runtime::Requirement::present("feature.x"));
+        Requirement::present("feature.x"));
     auto y_broken = plain("y", {svc("y.new", "y.new.if")});
     y_broken.fail_on_install = true;
     const std::vector<std::pair<std::string, ComponentSpec>> new_specs = {

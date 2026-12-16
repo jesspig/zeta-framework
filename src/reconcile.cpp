@@ -1,5 +1,7 @@
 #include "zeta/framework/reconcile.hpp"
 
+#include "zeta/framework/loader.hpp"
+
 #include <algorithm>
 #include <stdexcept>
 #include <unordered_set>
@@ -43,6 +45,25 @@ ReloadEligibility evaluate_eligibility(const EligibilityInput& input) {
   return ReloadEligibility{true, ""};
 }
 
+Reconciler::Reconciler(runtime::Runtime& runtime, ExtensionLoader& loader,
+                       ResourceRegistry& resources)
+    : Reconciler(runtime, loader.contributions(), resources) {
+  loader_ = &loader;
+}
+
+ReloadEligibility Reconciler::eligibility_for(const ComponentSpec& spec) const {
+  auto gates = spec.eligibility;
+  if (loader_) {
+    if (auto record = loader_->record(spec.id)) {
+      gates.manifest_ok &= record->has_manifest && record->state != LoadState::Skipped;
+      gates.digest_ok &= record->variant && !record->variant->sha256.empty() &&
+                         (record->state == LoadState::Loaded || record->state == LoadState::Active);
+      gates.level_ok &= record->initialized && !record->init_deferred;
+    }
+  }
+  return evaluate_eligibility(gates);
+}
+
 ReconcileOutcome Reconciler::define_component(ComponentSpec spec) {
   if (!spec.id.empty() && specs_.contains(spec.id)) {
     return fail_outcome(kReloadError,
@@ -55,19 +76,21 @@ ReconcileOutcome Reconciler::store_spec(ComponentSpec spec) {
   if (spec.id.empty()) {
     return fail_outcome(kReloadError, "component id must be non-empty");
   }
-  for (auto& contribution : spec.contributions) {
+  ReconcileOutcome outcome;
+  std::erase_if(spec.contributions, [&](Contribution& contribution) {
     contribution.owner_id = spec.id;
     auto valid = validate_contribution(contribution);
-    if (!valid.accepted) {
-      return fail_outcome(valid.code.empty() ? "E-REG-01" : valid.code,
-                          "component " + spec.id + " contribution " +
-                              contribution.name + " rejected: " + valid.error);
-    }
+    if (valid.accepted) return false;
+    outcome.code = valid.code;
+    outcome.message += "component " + spec.id + " contribution " +
+                       contribution.name + " rejected: " + valid.error + "\n";
+    return true;
+  });
+  if (!outcome.code.empty() && spec.contributions.empty()) return outcome;
+  if (is_installed(spec.id) && !dispose_installed(spec.id)) {
+    return fail_outcome(kReloadError, "dispose failed: " + spec.id);
   }
-  if (is_installed(spec.id)) {
-    dispose_installed(spec.id);
-  }
-  const ReloadEligibility eligibility = evaluate_eligibility(spec.eligibility);
+  const ReloadEligibility eligibility = eligibility_for(spec);
   ComponentRecord record;
   record.id = spec.id;
   record.eligible_for_reload = eligibility.eligible;
@@ -75,7 +98,6 @@ ReconcileOutcome Reconciler::store_spec(ComponentSpec spec) {
   const std::string component_id = spec.id;
   specs_[component_id] = std::move(spec);
   records_[component_id] = record;
-  ReconcileOutcome outcome;
   outcome.ok = true;
   return outcome;
 }
@@ -137,26 +159,29 @@ std::optional<Reconciler::InstallFailure> Reconciler::install_fresh(
   for (const auto& requirement : spec.coeffect_requirements) {
     fiber_spec.inject.push_back(gate_for(requirement));
   }
-  fiber_spec.apply = [this, spec](runtime::FiberContext&, const std::optional<Value>&) {
+  auto target = staging_ ? staging_ : std::make_shared<Targets>(Targets{&contributions_, &resources_, {}});
+  fiber_spec.apply = [target, spec](runtime::FiberContext&, const std::optional<Value>&) {
     if (spec.fail_on_install) throw std::runtime_error("install failed: " + spec.id);
     std::vector<runtime::Disposer> undo;
     try {
       for (const auto& contribution : spec.contributions) {
-        auto registered = contributions_.register_typed(contribution);
+        auto registered = target->contributions->register_typed(contribution);
         if (!registered.accepted) throw std::runtime_error(registered.error);
-        undo.push_back([this, contribution, slot = registered.generation] {
-          contributions_.unregister_slot(contribution.owner_id, contribution.kind,
-                                         contribution.name, slot);
+        target->slots[{contribution.kind, contribution.name}] = registered.generation;
+        undo.push_back([target, contribution, slot = registered.generation] {
+          if (target->contributions->unregister_slot(contribution.owner_id,
+                  contribution.kind, contribution.name, slot) &&
+              contribution.kind == ContributionKind::Resource) {
+            target->resources->unregister_resource(resource_fields(contribution).first,
+                                                   contribution.name);
+          }
+          target->slots.erase({contribution.kind, contribution.name});
           return std::nullopt;
         });
         if (contribution.kind == ContributionKind::Resource) {
           auto [category, body] = resource_fields(contribution);
-          auto synced = resources_.register_resource(category, contribution.name, body);
+          auto synced = target->resources->register_resource(category, contribution.name, body);
           if (!synced.ok) throw std::runtime_error("resource rejected: " + contribution.name);
-          undo.push_back([this, category, name = contribution.name] {
-            resources_.unregister_resource(category, name);
-            return std::nullopt;
-          });
         }
       }
     } catch (...) {
@@ -176,6 +201,7 @@ std::optional<Reconciler::InstallFailure> Reconciler::install_fresh(
     added.fiber->remove();
     return InstallFailure{record.last_error};
   }
+  targets_[id] = target;
   record.fiber_id = added.fiber->uid();
   record.installed = true;
   record.running = added.fiber->kind() == runtime::LifecycleState::Kind::Active;
@@ -192,12 +218,14 @@ bool Reconciler::dispose_installed(const std::string& id) {
   }
   const runtime::FiberId fiber_id = *record_it->second.fiber_id;
   auto fiber = runtime_.fiber(fiber_id);
-  if (fiber && fiber->remove()) return false;
+  const bool failed = fiber && fiber->remove().has_value();
+  if (failed && fiber->kind() != runtime::LifecycleState::Kind::Disposed) return false;
+  targets_.erase(id);
   record_it->second.installed = false;
   record_it->second.running = false;
   record_it->second.fiber_id.reset();
   erase_value(start_order_, id);
-  return true;
+  return !failed;
 }
 
 void Reconciler::refresh_running() {
@@ -285,48 +313,30 @@ ReconcileOutcome Reconciler::reconcile(
     const std::vector<std::string>& desired_ids) {
   ReconcileOutcome outcome;
   outcome.plan = plan(desired_ids);
-  std::map<std::string, ComponentSpec> snapshot;
-  for (const auto& id : start_order_) snapshot[id] = specs_.at(id);
-
-  std::vector<std::string> started_now;
-  auto rollback = [&]() {
-    for (auto it = started_now.rbegin(); it != started_now.rend(); ++it) {
-      dispose_installed(*it);
+  const auto original = start_order_;
+  std::vector<std::string> started;
+  auto rollback = [&](const std::string& reason) {
+    bool restored = true;
+    for (auto it = started.rbegin(); it != started.rend(); ++it) {
+      if (!dispose_installed(*it)) restored = false;
     }
-    started_now.clear();
-    for (const auto& id : start_order_) {
-      (void)snapshot;
-      (void)id;
+    for (const auto& id : original) {
+      if (!is_installed(id) && install_fresh(id, specs_.at(id))) restored = false;
     }
+    if (restored) start_order_ = original;
+    outcome.code = kReloadError;
+    outcome.message = "reconcile aborted and rolled back: " + reason +
+        (restored ? "; snapshot restored" : "; snapshot restore incomplete");
+    return outcome;
   };
-
   for (const auto& id : outcome.plan.to_start) {
-    auto started = start_component(id);
-    if (!started.ok) {
-      rollback();
-      outcome.ok = false;
-      outcome.code = kReloadError;
-      outcome.message =
-          "reconcile aborted and rolled back: " + started.message;
-      return outcome;
-    }
-    started_now.push_back(id);
+    auto result = start_component(id);
+    if (!result.ok) return rollback(result.message);
+    started.push_back(id);
   }
-  std::vector<std::string> stopped_now;
   for (const auto& id : outcome.plan.to_stop) {
-    auto stopped = stop_component(id);
-    if (!stopped.ok) {
-      rollback();
-      for (const auto& stopped_id : stopped_now) {
-        install_fresh(stopped_id, snapshot.at(stopped_id));
-      }
-      outcome.ok = false;
-      outcome.code = kReloadError;
-      outcome.message =
-          "reconcile aborted and rolled back: " + stopped.message;
-      return outcome;
-    }
-    stopped_now.push_back(id);
+    auto result = stop_component(id);
+    if (!result.ok) return rollback(result.message);
   }
   outcome.ok = true;
   return outcome;
@@ -335,82 +345,157 @@ ReconcileOutcome Reconciler::reconcile(
 ReloadOutcome Reconciler::reload_all(
     const std::vector<std::pair<std::string, ComponentSpec>>& new_specs) {
   ReloadOutcome outcome;
-  std::vector<std::string> snapshot_order;
-  std::map<std::string, ComponentSpec> snapshot_specs;
-  for (const auto& id : start_order_) {
-    const ComponentRecord& record = records_.at(id);
-    if (!record.eligible_for_reload) {
+  const auto order = start_order_;
+  const auto records = records_;
+  const auto specs = specs_;
+  const auto targets = targets_;
+  ContributionRegistry pending;
+  ResourceRegistry resources;
+  std::vector<std::string> retiring, prepared;
+  std::map<std::string, ComponentSpec> changes;
+  std::unordered_set<std::string> desired;
+  bool published = false;
+  auto abort = [&](const std::string& id, const std::string& message) {
+    staging_.reset();
+    bool restored = true;
+    for (auto it = prepared.rbegin(); it != prepared.rend(); ++it) {
+      if (!dispose_installed(*it)) restored = false;
+    }
+    if (published) {
+      // Cleanup may have stopped only a suffix. Preserve slot identity for
+      // the old fibers that are still running and still own their inverses.
+      std::scoped_lock lock(contributions_.mu_, resources_.mu_);
+      for (const auto& old : retiring) {
+        for (const auto& [key, slot] : targets.at(old)->slots) {
+          auto it = pending.entries_.find(key);
+          if (it == pending.entries_.end() || it->second.generation != slot) continue;
+          if (!contributions_.entries_.try_emplace(key, it->second).second) {
+            restored = false;
+            continue;
+          }
+          if (key.first == ContributionKind::Resource) {
+            auto resource = std::make_pair(resource_fields(it->second).first, key.second);
+            if (resources.entries_.contains(resource)) {
+              resources_.entries_.try_emplace(resource, resources.entries_.at(resource));
+            }
+          }
+        }
+      }
+    }
+    specs_ = specs;
+    records_ = records;
+    targets_ = targets;
+    start_order_ = order;
+    for (const auto& old : order) {
+      if (runtime_.fiber(*records.at(old).fiber_id)) continue;
+      records_[old].installed = records_[old].running = false;
+      records_[old].fiber_id.reset();
+      if (install_fresh(old, specs.at(old))) {
+        erase_value(start_order_, old);
+        restored = false;
+      }
+    }
+    outcome.failed.push_back(id);
+    outcome.code = kReloadError;
+    outcome.message = "reload aborted and rolled back: " + message +
+        (restored ? "; snapshot restored" : "; snapshot restore incomplete");
+    return outcome;
+  };
+  for (auto [id, spec] : new_specs) {
+    if (!desired.insert(id).second) return abort(id, "duplicate component: " + id);
+    spec.id = id;
+    if (!eligibility_for(spec).eligible ||
+        (is_installed(id) && !eligibility_for(specs.at(id)).eligible)) {
       outcome.downgraded.push_back(id);
       continue;
     }
-    snapshot_order.push_back(id);
-    snapshot_specs[id] = specs_.at(id);
-  }
-
-  auto reinstall_snapshot = [&]() -> bool {
-    bool all_ok = true;
-    for (const auto& id : snapshot_order) {
-      if (is_installed(id)) continue;
-      specs_[id] = snapshot_specs[id];
-      if (install_fresh(id, snapshot_specs[id]).has_value()) all_ok = false;
-    }
-    return all_ok;
-  };
-
-  for (auto it = snapshot_order.rbegin(); it != snapshot_order.rend(); ++it) {
-    if (!dispose_installed(*it)) {
-      const bool restored = reinstall_snapshot();
-      outcome.ok = false;
-      outcome.code = kReloadError;
-      outcome.message =
-          std::string("reload dispose failed for ") + *it +
-          (restored ? "; snapshot restored" : "; snapshot restore incomplete");
-      return outcome;
-    }
-  }
-
-  std::vector<std::string> installed_now;
-  for (const auto& entry : new_specs) {
-    const std::string& id = entry.first;
-    if (contains(outcome.downgraded, id)) continue;
-    ComponentSpec spec = entry.second;
-    spec.id = id;
-    for (auto& contribution : spec.contributions) {
-      contribution.owner_id = id;
-    }
-    auto defined = store_spec(spec);
-    if (!defined.ok) {
-      for (auto it = installed_now.rbegin(); it != installed_now.rend(); ++it) {
-        dispose_installed(*it);
+    for (auto& item : spec.contributions) item.owner_id = id;
+    if (is_running(id)) {
+      const auto& old = specs.at(id);
+      bool same = old.code_key || spec.code_key ? old.code_key == spec.code_key :
+          old.contributions == spec.contributions &&
+          old.coeffect_requirements == spec.coeffect_requirements &&
+          old.fail_on_install == spec.fail_on_install;
+      if (same) {
+        outcome.reused.push_back(id);
+        continue;
       }
-      const bool restored = reinstall_snapshot();
-      outcome.ok = false;
-      outcome.code = kReloadError;
-      outcome.message =
-          "reload aborted and rolled back: " + defined.message +
-          (restored ? "; snapshot restored" : "; snapshot restore incomplete");
-      outcome.reloaded.clear();
-      return outcome;
     }
-    auto failure = install_fresh(id, specs_.at(id));
-    if (failure.has_value()) {
-      for (auto it = installed_now.rbegin(); it != installed_now.rend(); ++it) {
-        dispose_installed(*it);
+    changes.emplace(id, std::move(spec));
+  }
+  for (const auto& id : order) {
+    if (desired.contains(id) && !changes.contains(id)) continue;
+    if (!eligibility_for(specs.at(id)).eligible) {
+      outcome.downgraded.push_back(id);
+      continue;
+    }
+    retiring.push_back(id);
+  }
+  // Detect concurrent native registrations before publishing either table.
+  std::uint64_t generation;
+  decltype(resources.entries_) previous_resources;
+  decltype(pending.entries_) previous_entries;
+  {
+    std::scoped_lock lock(contributions_.mu_, resources_.mu_);
+    previous_entries = pending.entries_ = contributions_.entries_;
+    generation = pending.next_generation_ = contributions_.next_generation_;
+    pending.limits_ = contributions_.limits_;
+    previous_resources = resources.entries_ = resources_.entries_;
+  }
+  for (const auto& id : retiring) {
+    for (auto& [key, slot] : targets.at(id)->slots) {
+      auto entry = pending.entries_.find(key);
+      if (entry == pending.entries_.end() || entry->second.generation != slot) continue;
+      if (key.first == ContributionKind::Resource) {
+        resources.unregister_resource(resource_fields(entry->second).first, key.second);
       }
-      const bool restored = reinstall_snapshot();
-      outcome.ok = false;
-      outcome.code = kReloadError;
-      outcome.message =
-          "reload aborted and rolled back: component " + id +
-          " failed to install: " + failure->message +
-          (restored ? "; snapshot restored" : "; snapshot restore incomplete");
-      outcome.reloaded.clear();
-      return outcome;
+      pending.entries_.erase(entry);
     }
-    installed_now.push_back(id);
-    outcome.reloaded.push_back(id);
+    targets_.erase(id);
+    auto& record = records_[id];
+    record.installed = record.running = false;
+    record.fiber_id.reset();
+    if (!desired.contains(id)) erase_value(start_order_, id);
+  }
+  for (const auto& [id, input] : new_specs) {
+    if (!changes.contains(id)) continue;
+    auto defined = store_spec(std::move(changes.at(id)));
+    if (!defined.ok) return abort(id, defined.message);
+    outcome.message += defined.message;
+    staging_ = std::make_shared<Targets>(Targets{&pending, &resources, {}});
+    if (auto failure = install_fresh(id, specs_.at(id))) return abort(id, failure->message);
+    staging_.reset();
+    prepared.push_back(id);
+  }
+  {
+    std::scoped_lock lock(contributions_.mu_, resources_.mu_);
+    if (contributions_.next_generation_ != generation || contributions_.entries_ != previous_entries ||
+        resources_.entries_ != previous_resources ||
+        contributions_.limits_.max_payload_bytes != pending.limits_.max_payload_bytes ||
+        contributions_.limits_.max_contributions != pending.limits_.max_contributions) {
+      return abort("", "registries changed during reload");
+    }
+    pending.entries_.swap(contributions_.entries_);
+    resources.entries_.swap(resources_.entries_);
+    contributions_.next_generation_ = pending.next_generation_;
+    published = true;
+    for (const auto& id : prepared) {
+      targets_.at(id)->contributions = &contributions_;
+      targets_.at(id)->resources = &resources_;
+    }
+  }
+  for (auto it = retiring.rbegin(); it != retiring.rend(); ++it) {
+    auto fiber = runtime_.fiber(*records.at(*it).fiber_id);
+    if (fiber && fiber->remove()) return abort(*it, "retired fiber cleanup failed: " + *it);
   }
   outcome.ok = true;
+  outcome.reloaded = prepared;
+  for (const auto& id : prepared) {
+    if (!is_running(id)) outcome.parked.push_back(id);
+    else if (records.contains(id) && !records.at(id).last_error.empty()) outcome.retried.push_back(id);
+    else outcome.restarted.push_back(id);
+  }
+  for (const auto& id : retiring) if (!desired.contains(id)) outcome.ended.push_back(id);
   return outcome;
 }
 

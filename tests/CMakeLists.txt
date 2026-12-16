@@ -16,6 +16,7 @@ zeta_framework_add_test(objects objects_test.cpp)
 zeta_framework_add_test(store store_test.cpp)
 zeta_framework_add_test(manifest manifest_test.cpp)
 zeta_framework_add_test(watcher watcher_test.cpp)
+zeta_framework_add_test(hmr hmr_test.cpp)
 
 zeta_framework_add_test(contribution contribution_test.cpp)
 zeta_framework_add_test(sdk sdk_test.cpp)

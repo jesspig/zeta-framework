@@ -108,6 +108,10 @@ int main() {
     host.loader().register_manifest_file((dir / "manifest.json").string());
     auto outcome = host.loader().load_in_process("ext.sample");
     CHECK(outcome.ok);
+    ComponentSpec bound;
+    bound.id = "ext.sample";
+    CHECK(host.reconciler().define_component(bound).ok);
+    CHECK(!host.reconciler().component(bound.id)->eligible_for_reload);
     CHECK(host.loader().raise_init_level(InitLevel::Full));
     CHECK(host.contributions().find(ContributionKind::Service, "sample.echo").has_value());
     CHECK_EQ(host.contributions().find(ContributionKind::Service, "sample.echo")->owner_id,

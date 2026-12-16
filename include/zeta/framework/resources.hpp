@@ -43,6 +43,7 @@ class ResourceRegistry {
   bool empty() const { return size() == 0; }
 
  private:
+  friend class Reconciler;
   mutable std::mutex mu_;
   std::map<std::pair<std::string, std::string>, std::string> entries_;
 };

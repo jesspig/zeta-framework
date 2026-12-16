@@ -47,6 +47,9 @@ add_library(zeta_framework
   src/store_sqlite.cpp
   src/manifest.cpp
   src/watcher.cpp
+  src/hmr.cpp
+  src/hmr_graph.cpp
+  src/hmr_controller.cpp
   src/contribution.cpp
   src/sdk.cpp
   src/loader.cpp

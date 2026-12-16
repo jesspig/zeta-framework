@@ -1,4 +1,6 @@
 #include "test_framework.hpp"
+#include <atomic>
+#include <thread>
 
 #include "zeta/framework/reconcile.hpp"
 
@@ -137,7 +139,7 @@ int main() {
     CHECK_EQ(fiber_of(rec, "b"), b_fiber);
   }
 
-  // Transactional reload, success path: full dispose + fresh fibers.
+  // Only changed components acquire fresh fibers.
   {
     zeta::runtime::Runtime runtime;
     ContributionRegistry contributions;
@@ -164,10 +166,10 @@ int main() {
         {"x", x_new}, {"y", y_spec}};
     auto outcome = rec.reload_all(new_specs);
     CHECK(outcome.ok);
-    CHECK_EQ(outcome.reloaded.size(), std::size_t{2});
+    CHECK(outcome.reloaded == std::vector<std::string>{"x"});
     CHECK(outcome.downgraded.empty());
     CHECK(fiber_of(rec, "x") != x_fiber_before);
-    CHECK(fiber_of(rec, "y") != y_fiber_before);
+    CHECK_EQ(fiber_of(rec, "y"), y_fiber_before);
     CHECK(!contributions.find(ContributionKind::Service, "x.old").has_value());
     CHECK(contributions.find(ContributionKind::Service, "x.new").has_value());
     CHECK(contributions.find(ContributionKind::Service, "y.svc").has_value());
@@ -215,7 +217,8 @@ int main() {
 
     const std::vector<Contribution> after = contributions.list();
     CHECK(after == before);
-    CHECK(fiber_of(rec, "x") != x_fiber_before);
+    CHECK_EQ(fiber_of(rec, "x"), x_fiber_before);
+    CHECK_EQ(after.front().generation, before.front().generation);
     CHECK(rec.is_running("x"));
     CHECK(rec.is_running("y"));
     CHECK(!contributions.find(ContributionKind::Service, "x.new").has_value());
@@ -293,5 +296,91 @@ int main() {
     CHECK(rec.stop_component("ok").ok);
   }
 
+  {
+    zeta::runtime::Runtime runtime;
+    ContributionRegistry contributions;
+    ResourceRegistry resources;
+    Reconciler rec(runtime, contributions, resources);
+    auto mixed = rec.define_component(plain("mixed", {svc("", "invalid"), svc("good", "ok")}));
+    CHECK(mixed.ok);
+    CHECK_EQ(mixed.code, std::string("E-REG-01"));
+    CHECK(rec.start_component("mixed").ok);
+    CHECK_EQ(contributions.size(), std::size_t{1});
+    CHECK(contributions.find(ContributionKind::Service, "good").has_value());
+  }
+  {
+    zeta::runtime::Runtime runtime;
+    ContributionRegistry contributions;
+    ResourceRegistry resources;
+    Reconciler rec(runtime, contributions, resources);
+    auto make = [](std::string text) {
+      return plain("theme", {resource("style", "themes", text)});
+    };
+    CHECK(rec.define_component(make("old")).ok);
+    CHECK(rec.start_component("theme").ok);
+    std::atomic<bool> hole = false, started = false;
+    std::jthread reader([&](std::stop_token token) {
+      do {
+        if (!resources.find("themes", "style") ||
+            !contributions.find(ContributionKind::Resource, "style")) hole = true;
+        started = true;
+      } while (!token.stop_requested());
+    });
+    while (!started) std::this_thread::yield();
+    for (int i = 0; i < 20; ++i) {
+      auto text = std::to_string(i);
+      CHECK(rec.reload_all({{"theme", make(text)}}).ok);
+      CHECK_EQ(resources.find("themes", "style"), text);
+    }
+    reader.request_stop();
+    reader.join();
+    CHECK(!hole);
+    auto low = plain("low", {});
+    low.eligibility.level_ok = false;
+    CHECK(rec.reload_all({{"low", low}, {"theme", make("19")}}).downgraded ==
+          std::vector<std::string>{"low"});
+    CHECK(!rec.is_installed("low"));
+    CHECK(rec.stop_component("theme").ok);
+    CHECK(resources.empty() && contributions.empty());
+  }
+  {
+    zeta::runtime::Runtime runtime;
+    ContributionRegistry contributions;
+    ResourceRegistry resources;
+    Reconciler rec(runtime, contributions, resources);
+    for (std::string id : {"a", "b", "c", "d"}) {
+      CHECK(rec.define_component(plain(id, {svc(id, "v1")})).ok);
+    }
+    CHECK(rec.reconcile({"a", "b", "c"}).ok);
+    auto before = rec.started_ids();
+    auto parent = runtime.fiber(fiber_of(rec, "b"));
+    zeta::runtime::FiberSpec child;
+    child.uid = "fault.child";
+    child.parent = parent.get();
+    child.realm = parent->realm();
+    child.apply = [](auto&, auto&) {
+      return zeta::runtime::Effect::disposer([] {
+        return zeta::runtime::make_effect_error("stop fault");
+      });
+    };
+    auto fault = runtime.create(child);
+    CHECK(fault.fiber && !fault.fiber->refresh());
+    auto result = rec.reconcile({"a", "d"});
+    CHECK(!result.ok);
+    CHECK_EQ(rec.started_ids(), before);
+    CHECK(rec.is_running("b") && rec.is_running("c"));
+    CHECK(!rec.is_installed("d"));
+    CHECK_EQ(contributions.size(), std::size_t{3});
+    child.uid = "fault.reload";
+    auto restored = runtime.fiber(fiber_of(rec, "b"));
+    child.parent = restored.get();
+    auto reload_fault = runtime.create(child);
+    CHECK(reload_fault.fiber && !reload_fault.fiber->refresh());
+    auto snapshot = contributions.list();
+    auto reload = rec.reload_all({{"b", plain("b", {svc("b", "v2")})}});
+    CHECK(!reload.ok && reload.reloaded.empty());
+    CHECK_EQ(rec.started_ids(), before);
+    CHECK_EQ(contributions.list(), snapshot);
+  }
   return zftest::finish();
 }

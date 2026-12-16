@@ -5,6 +5,8 @@
 // a directory (recursively). Callbacks run on the watcher thread.
 
 #include <atomic>
+#include <exception>
+#include <mutex>
 #include <cstdint>
 #include <map>
 #include <functional>
@@ -37,6 +39,7 @@ class FileWatcher {
   bool start(std::string directory, FileChangeHandler handler,
              int interval_ms = 100);
   void stop();
+  std::vector<std::exception_ptr> errors() const;
   bool running() const { return running_.load(); }
 
   // Implementation detail shared with the snapshot helper.
@@ -51,6 +54,8 @@ class FileWatcher {
 
  private:
   void loop();
+  mutable std::mutex error_mu_;
+  std::vector<std::exception_ptr> errors_;
   std::string directory_;
   FileChangeHandler handler_;
   int interval_ms_ = 100;

@@ -33,8 +33,10 @@ int main() {
   CHECK(value_matches(FieldType::Null, Value::null()));
   CHECK(value_matches(FieldType::Bool, Value::boolean(true)));
   CHECK(value_matches(FieldType::I64, Value::i64(-1)));
-  CHECK(!value_matches(FieldType::I64, Value::u64(1)));
-  CHECK(value_matches(FieldType::U64, Value::u64(1)));
+  CHECK(value_matches(FieldType::I64, Value::u64(1)));
+  CHECK(!value_matches(FieldType::U64, Value::u64(1)));
+  CHECK(value_matches(FieldType::U64, Value::u64(UINT64_MAX)));
+  CHECK(!value_matches(FieldType::I64, Value::u64(UINT64_MAX)));
   CHECK(value_matches(FieldType::F64, Value::f64(1.5)));
   CHECK(!value_matches(FieldType::F64, Value::i64(1)));
   CHECK(value_matches(FieldType::String, Value::string("x")));

@@ -1,36 +1,9 @@
 #pragma once
 
-// Context facade (IF-05 companion): symbol-identity keys, realms,
-// binding get/set/provide semantics, read views, and the accepts
-// version gate.
-//
-// define_key mints a fresh identity on every call: two keys with the
-// same description are different keys (symbol identity). The display
-// name carries an "@" prefix (optionally "@namespace/name").
-//
-// A Context owns (or shares, when forked) a binding store. set()
-// installs a value and returns a Disposer that restores the captured
-// previous binding unconditionally (the TS set() inverse). provide()
-// installs a value and returns a Disposer that restores the previous
-// binding -- but only when the current binding is still the one
-// provide installed (identity-checked disposal, mirroring slot
-// identity: a later overwrite is not undone).
-// Every write also mirrors into the runtime coeffect store under a
-// deterministic per-key name (see coeffect_name), so runtime fibers
-// whose requirements name that coeffect activate and deactivate with
-// context writes. The mirror is the single adapter point if the
-// runtime coeffect key type changes.
-//
-// Events registered through a context are bucketed by its realm.
-//
-// A Registry is the contribution fan-in companion: values are kept in
-// comparator order (or insertion order without one), compose derives a
-// single value, and compose/ watcher exceptions are collected in
-// errors() instead of escaping. resolve() returns the fallback when
-// compose throws.
-
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -40,50 +13,90 @@
 
 #include "zeta/framework/events.hpp"
 #include "zeta/framework/objects.hpp"
-#include "zeta/runtime/fiber.hpp"
+#include "zeta/runtime/reflect.hpp"
 
 namespace zeta::framework {
+
+struct KeyOptions {
+  std::optional<std::map<std::string, std::function<Value(const Value&)>>> operations;
+  bool commutative = false;
+};
 
 class ContextKey {
  public:
   ContextKey() = default;
   const std::string& description() const { return description_; }
-  const std::string& name() const { return name_; }
-  std::uint64_t identity() const { return identity_; }
-  bool valid() const { return identity_ != 0; }
-  bool operator==(const ContextKey& other) const {
-    return identity_ == other.identity_;
-  }
-  bool operator!=(const ContextKey& other) const { return !(*this == other); }
+  const std::string& name() const { return display_; }
+  const runtime::CoeffectKey& native() const { return key_; }
+  std::uint64_t identity() const { return key_.symbol; }
+  bool valid() const { return identity() != 0; }
+  bool operator==(const ContextKey& other) const { return key_ == other.key_; }
 
  private:
-  friend ContextKey define_key(std::string description);
-  friend ContextKey define_key(std::string description, std::string ns);
+  friend ContextKey define_key(std::string, std::string, KeyOptions);
+  runtime::CoeffectKey key_;
   std::string description_;
-  std::string name_;
-  std::uint64_t identity_ = 0;
+  std::string display_;
 };
 
-// Mints a new unique key identity per call. name() is "@"+description
-// unless the description already starts with "@".
-ContextKey define_key(std::string description);
-// name() is "@"+ns+"/"+description (leading "@" stripped first).
-ContextKey define_key(std::string description, std::string ns);
+ContextKey define_key(std::string qualified, KeyOptions options = {});
+ContextKey define_key(std::string ns, std::string name, KeyOptions options = {});
 
 class Context;
+struct Component {
+  std::string name;
+  std::optional<std::string> version;
+  std::vector<ContextKey> inject;
+  std::vector<ContextKey> provide;
+  std::map<std::string, std::string> accepts;
+  std::function<runtime::Effect(Context&, const std::optional<Value>&)> apply;
+  std::function<std::future<runtime::Effect>(Context&, const std::optional<Value>&)> async_apply;
+};
+
+inline Component define_component(Component spec) { return spec; }
+
+class ContextFiber {
+ public:
+  const std::string& uid() const { return fiber_->uid(); }
+  runtime::LifecycleState state() const { return fiber_->state(); }
+  std::uint64_t revision() const { return fiber_->revision(); }
+  std::optional<runtime::EffectError> update(std::optional<Value> config = {}) {
+    return fiber_->update(std::move(config));
+  }
+  std::optional<runtime::EffectError> remove();
+  std::optional<runtime::EffectError> ready;
+
+ private:
+  friend class Context;
+  std::shared_ptr<runtime::Fiber> fiber_;
+  std::function<void()> forget_;
+};
 
 class ContextView {
  public:
   ContextView() = default;
-  explicit ContextView(const Context* context) : context_(context) {}
   std::optional<Value> get(const ContextKey& key) const;
-  bool has(const ContextKey& key) const;
-  const std::string& realm() const;
+  Value require(const ContextKey& key) const;
+  Value registry_get(const ContextKey& key) const { return require(key); }
+  Value operator[](const ContextKey& key) const { return require(key); }
+  runtime::Disposer set(const ContextKey& key, Value value) const;
+  bool has(const ContextKey& key) const { return get(key).has_value(); }
+  const std::string& realm() const { return realm_; }
   bool accepts(std::string_view version) const;
-  bool valid() const { return context_ != nullptr; }
+  bool valid() const { return static_cast<bool>(read_); }
 
  private:
-  const Context* context_ = nullptr;
+  friend class Context;
+  std::function<runtime::ReflectResult(const ContextKey&, bool)> read_;
+  std::function<runtime::Disposer(const ContextKey&, Value)> write_;
+  std::function<bool(std::string_view)> accepts_;
+  std::string realm_;
+};
+
+struct ContextOptions {
+  std::string uid;
+  runtime::EffectObserver* observer = nullptr;
+  std::optional<runtime::Realm> realm;
 };
 
 class Context {
@@ -91,85 +104,79 @@ class Context {
   class Disposer {
    public:
     Disposer() = default;
-    explicit Disposer(std::function<void()> fn) : fn_(std::move(fn)) {}
-    void dispose() {
-      if (!disposed_ && fn_) {
-        disposed_ = true;
-        fn_();
-      }
-    }
-    bool disposed() const { return disposed_; }
+    explicit Disposer(std::function<void()> fn);
+    void dispose() const;
+    bool disposed() const { return done_ && done_->load(); }
     explicit operator bool() const { return fn_ != nullptr; }
 
    private:
     std::function<void()> fn_;
-    bool disposed_ = false;
+    std::shared_ptr<std::atomic<bool>> done_;
   };
 
+  explicit Context(ContextOptions options = {});
   Context(runtime::Runtime& runtime, EventBus& bus, std::string realm = "");
+  ~Context();
   Context(const Context&) = delete;
   Context& operator=(const Context&) = delete;
-
-  const std::string& realm() const { return realm_; }
-
-  ContextKey define_key(std::string description) const {
-    return zeta::framework::define_key(std::move(description));
+  const std::string& realm() const;
+  const std::string& uid() const;
+  runtime::Realm realm_id() const;
+  bool disposed() const;
+  ContextKey define_key(std::string qualified) const {
+    return framework::define_key(std::move(qualified));
   }
-  ContextKey define_key(std::string description, std::string ns) const {
-    return zeta::framework::define_key(std::move(description), std::move(ns));
+  ContextKey define_key(std::string ns, std::string name) const {
+    return framework::define_key(std::move(ns), std::move(name));
   }
-
+  runtime::ReflectResult read(const ContextKey& key, bool strict = true) const;
+  Value require(const ContextKey& key) const;
   std::optional<Value> get(const ContextKey& key) const;
-  bool has(const ContextKey& key) const;
-  // Installs a binding and returns a Disposer that restores the
-  // previous binding (or erases it when none existed).
+  bool has(const ContextKey& key) const { return get(key).has_value(); }
   Disposer set(const ContextKey& key, Value value);
   std::optional<Value> erase(const ContextKey& key);
-  // Installs a binding whose Disposer only restores it while this
-  // binding is still current (identity-checked inverse).
-  Disposer provide(const ContextKey& key, Value value);
-
-  // Shares the binding store (and runtime mirror) under a new realm.
+  Disposer provide(const ContextKey& key, Value value, runtime::ProvideOptions options = {});
   Context fork(std::string realm) const;
-  ContextView view() const { return ContextView(this); }
-  // Read-through alias of view(): C++ has no proxy traps, so proxy()
-  // exposes the same live read view.
-  ContextView proxy() const { return ContextView(this); }
-
+  Context isolate(const ContextKey& key, std::optional<runtime::Realm> realm = {}) const;
+  Context intercept(const ContextKey& key, Value metadata) const;
+  Context intercept(const ContextKey& key, std::function<Value(const Value&)> transform) const;
+  ContextView view() const;
+  ContextView proxy() const;
+  ContextFiber use(Component component, std::optional<Value> config = {});
+  runtime::Disposer effect(std::function<runtime::Effect(Context&)> callback,
+                           std::optional<std::string> label = {});
+  runtime::DrainResult notify(std::optional<std::vector<ContextKey>> keys = {});
+  std::optional<runtime::EffectError> dispose();
   void set_accepted_versions(std::vector<std::string> versions);
-  const std::vector<std::string>& accepted_versions() const {
-    return accepted_versions_;
-  }
-  // Exact-match version gate. An empty accepted list means no gate.
+  const std::vector<std::string>& accepted_versions() const;
   bool accepts(std::string_view version) const;
-
   std::string coeffect_name(const ContextKey& key) const;
-
   std::uint64_t on(std::string event, EventBus::Handler handler);
-  EmitResult emit(const std::string& event, const Value& payload) const;
-  EmitResult emit_mode(EmitMode mode, const std::string& event,
-                       const Value& payload) const;
+  Disposer on(std::string event, std::function<void(const Value&)> listener);
+  EmitResult emit(const std::string& event, const Value& payload = Value::null()) const;
+  EmitResult emit_mode(EmitMode mode, const std::string& event, const Value& payload) const;
 
  private:
-  struct State {
-    struct Entry {
-      Value value;
-      std::uint64_t generation = 0;
-    };
-    mutable std::recursive_mutex mu;
-    std::map<std::uint64_t, Entry> entries;
-    std::uint64_t next_generation = 1;
-  };
-  Context(runtime::Runtime& runtime, EventBus& bus, std::string realm,
-          std::shared_ptr<State> state,
-          std::vector<std::string> accepted_versions);
-
-  runtime::Runtime& runtime_;
-  EventBus& bus_;
-  std::string realm_;
+  struct State;
+  explicit Context(std::shared_ptr<State> state) : state_(std::move(state)) {}
+  void assert_active() const;
+  ContextView make_view(bool committed) const;
   std::shared_ptr<State> state_;
-  std::vector<std::string> accepted_versions_;
+  bool root_ = false;
 };
+
+inline Context create_context(ContextOptions options = {}) { return Context(std::move(options)); }
+inline ContextView create_view(const Context& ctx) { return ctx.proxy(); }
+inline ContextView create_compat_accessor(const Context& ctx) { return ctx.proxy(); }
+inline ContextFiber use(Context& ctx, Component component, std::optional<Value> config = {}) {
+  return ctx.use(std::move(component), std::move(config));
+}
+inline runtime::DrainResult notify(Context& ctx, std::optional<std::vector<ContextKey>> keys = {}) {
+  return ctx.notify(std::move(keys));
+}
+inline Context::Disposer on(Context& ctx, std::string event, std::function<void(const Value&)> handler) {
+  return ctx.on(std::move(event), std::move(handler));
+}
 
 // Ordered contribution registry (context-registry in the TS module).
 class Registry {
@@ -184,11 +191,13 @@ class Registry {
     ComposeFn compose;
     Value fallback = Value::null();
     CompareFn compare;
+    std::optional<runtime::Realm> realm_symbol;
   };
 
   Registry() = default;
   const std::string& name() const { return name_; }
   std::uint64_t version() const { return version_; }
+  const std::optional<runtime::Realm>& realm_symbol() const { return realm_symbol_; }
   const std::string& realm() const { return realm_; }
   std::vector<Value> contributions() const;
   Value compose(const std::vector<Value>& items) const;
@@ -215,6 +224,7 @@ class Registry {
   std::shared_ptr<State> state_ = std::make_shared<State>();
   std::string name_;
   std::uint64_t version_ = 0;
+  std::optional<runtime::Realm> realm_symbol_;
   std::string realm_;
   ComposeFn compose_;
   Value fallback_ = Value::null();

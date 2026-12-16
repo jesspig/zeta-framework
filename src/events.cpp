@@ -6,22 +6,8 @@
 namespace zeta::framework {
 namespace {
 
-struct InvokeOutcome {
-  bool threw = false;
-  std::optional<Value> value;
-  std::string error;
-};
-
-InvokeOutcome invoke_handler(const EventBus::Handler& handler,
-                             const Value& payload,
-                             const EventBus::NextFn& next) {
-  try {
-    return InvokeOutcome{false, handler(payload, next), ""};
-  } catch (const std::exception& error) {
-    return InvokeOutcome{true, std::nullopt, error.what()};
-  } catch (...) {
-    return InvokeOutcome{true, std::nullopt, "unknown exception"};
-  }
+std::string scope_name(DispatchOptions options) {
+  return options.scope ? "scope:" + std::to_string(options.scope->id) : "";
 }
 
 EventBus::NextFn invalid_next() {
@@ -29,16 +15,6 @@ EventBus::NextFn invalid_next() {
     throw std::runtime_error(
         "next() is only available in waterfall mode");
   };
-}
-
-// A defined return in the TS dispatchers is any value except false,
-// null and undefined; C++ represents a present optional as defined
-// unless it holds boolean false or null.
-bool is_defined(const std::optional<Value>& value) {
-  if (!value.has_value()) return false;
-  if (value->is_null()) return false;
-  if (const auto flag = value->as_bool()) return *flag;
-  return true;
 }
 
 }  // namespace
@@ -54,118 +30,179 @@ const char* emit_mode_name(EmitMode mode) {
   return "unknown";
 }
 
-std::uint64_t EventBus::on(std::string event, Handler handler,
-                           std::string scope) {
-  const std::lock_guard<std::mutex> lock(mu_);
-  const std::uint64_t token = next_token_++;
-  listeners_.push_back(
-      Listener{token, std::move(event), std::move(scope), std::move(handler)});
+EventBus::~EventBus() { drain(); }
+
+void EventBus::drain() {
+  std::vector<std::future<void>> pending;
+  {
+    std::lock_guard lock(mu_);
+    pending.swap(pending_);
+  }
+  for (auto& task : pending) task.wait();
+}
+
+std::uint64_t EventBus::attach(Listener listener, runtime::Disposer* disposer) {
+  std::uint64_t token;
+  {
+    std::lock_guard lock(subscriptions_->mu);
+    token = listener.token = subscriptions_->next++;
+    subscriptions_->listeners.push_back(std::move(listener));
+  }
+  runtime::Disposer detach = [weak = std::weak_ptr(subscriptions_), token] {
+    if (auto subscriptions = weak.lock()) {
+      std::lock_guard lock(subscriptions->mu);
+      std::erase_if(subscriptions->listeners, [token](const auto& item) { return item.token == token; });
+    }
+    return std::nullopt;
+  };
+  if (options_.ctx_effect) detach = options_.ctx_effect(detach);
+  if (disposer) *disposer = std::move(detach);
   return token;
 }
 
+std::uint64_t EventBus::on(std::string event, Handler handler, std::string scope) {
+  return attach({0, std::move(event), std::move(scope), std::move(handler), {}});
+}
+
+std::uint64_t EventBus::on_async(std::string event, AsyncHandler handler, std::string scope) {
+  return attach({0, std::move(event), std::move(scope), {}, std::move(handler)});
+}
+
+runtime::Disposer EventBus::on(std::string event, runtime::EventListener listener,
+                               DispatchOptions options) {
+  runtime::Disposer disposer;
+  Handler handler = [listener = std::move(listener)](const Value& input, const auto&) {
+    return listener(input);
+  };
+  attach({0, std::move(event), scope_name(options), std::move(handler), {}}, &disposer);
+  return disposer;
+}
+
+EmitResult EventBus::emit(const std::string& event, const Value& payload, DispatchOptions options) {
+  return emit(event, payload, scope_name(options));
+}
+
+EmitResult EventBus::parallel(const std::string& event, const Value& payload, DispatchOptions options) {
+  return parallel(event, payload, scope_name(options));
+}
+
+EmitResult EventBus::serial(const std::string& event, const Value& payload, DispatchOptions options) {
+  return serial(event, payload, scope_name(options));
+}
+
+EmitResult EventBus::bail(const std::string& event, const Value& payload, DispatchOptions options) {
+  return bail(event, payload, scope_name(options));
+}
+
+EmitResult EventBus::waterfall(const std::string& event, const Value& payload, DispatchOptions options) {
+  return waterfall(event, payload, scope_name(options));
+}
+
 bool EventBus::off(std::uint64_t token) {
-  const std::lock_guard<std::mutex> lock(mu_);
-  for (auto it = listeners_.begin(); it != listeners_.end(); ++it) {
-    if (it->token == token) {
-      listeners_.erase(it);
-      return true;
-    }
-  }
-  return false;
+  std::lock_guard lock(subscriptions_->mu);
+  return std::erase_if(subscriptions_->listeners, [token](const auto& item) {
+    return item.token == token;
+  }) != 0;
 }
 
 std::vector<EventBus::Listener> EventBus::matched(
     const std::string& event, const std::string& scope) const {
-  const std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard lock(subscriptions_->mu);
   std::vector<Listener> out;
-  for (const auto& listener : listeners_) {
-    if (listener.event != event) continue;
-    if (!listener.scope.empty() && listener.scope != scope) continue;
-    out.push_back(listener);
+  for (const auto& item : subscriptions_->listeners) {
+    if (item.event == event && (scope.empty() || item.scope == scope)) out.push_back(item);
   }
   return out;
 }
 
 EmitResult EventBus::emit_mode(EmitMode mode, const std::string& event,
-                               const Value& payload,
-                               const std::string& scope) {
-  const std::vector<Listener> listeners = matched(event, scope);
+                               const Value& payload, const std::string& scope) {
+  const auto listeners = matched(event, scope);
   EmitResult result;
-  switch (mode) {
-    case EmitMode::Emit:
-    case EmitMode::Parallel: {
-      const EventBus::NextFn next = invalid_next();
-      for (const auto& listener : listeners) {
-        auto outcome = invoke_handler(listener.handler, payload, next);
-        if (outcome.threw) {
-          result.errors.push_back(
-              HandlerError{listener.token, std::move(outcome.error)});
-        } else if (outcome.value.has_value()) {
-          result.results.push_back(std::move(*outcome.value));
+  auto dispatch = runtime::create_event_bus();
+  bool stopped = false;
+  struct Outcome {
+    std::optional<Value> value;
+    std::future<std::optional<Value>> pending;
+    std::optional<HandlerError> error;
+  };
+  std::vector<Outcome> outcomes(listeners.size());
+  for (std::size_t i = 0; i < listeners.size(); ++i) {
+    auto invoke = [&, i](const Value& input, NextFn next) -> std::optional<Value> {
+      if (stopped) return {};
+      const auto& listener = listeners[i];
+      auto& out = outcomes[i];
+      auto fail = [&](std::string message) {
+        out.error = HandlerError{listener.token, std::move(message)};
+        stopped = mode != EmitMode::Emit && mode != EmitMode::Parallel;
+        if (mode == EmitMode::Emit && options_.on_error) {
+          options_.on_error(runtime::make_effect_error(out.error->message));
         }
-      }
-      return result;
-    }
-    case EmitMode::Serial: {
-      const EventBus::NextFn next = invalid_next();
-      for (const auto& listener : listeners) {
-        auto outcome = invoke_handler(listener.handler, payload, next);
-        if (outcome.threw) {
-          result.errors.push_back(
-              HandlerError{listener.token, std::move(outcome.error)});
-          break;
-        }
-        if (is_defined(outcome.value)) {
-          result.results.push_back(*outcome.value);
-          result.value = std::move(*outcome.value);
-          break;
-        }
-      }
-      return result;
-    }
-    case EmitMode::Bail: {
-      const EventBus::NextFn next = invalid_next();
-      for (const auto& listener : listeners) {
-        auto outcome = invoke_handler(listener.handler, payload, next);
-        if (outcome.threw) {
-          result.errors.push_back(
-              HandlerError{listener.token, std::move(outcome.error)});
-          break;
-        }
-        if (is_defined(outcome.value)) {
-          result.value = std::move(*outcome.value);
-          result.bailed = true;
-          break;
-        }
-      }
-      return result;
-    }
-    case EmitMode::Waterfall: {
-      Value current = payload;
-      for (const auto& listener : listeners) {
-        bool advanced = false;
-        EventBus::NextFn next =
-            [&](const Value& next_payload) -> std::optional<Value> {
-          if (advanced) {
-            throw std::runtime_error(
-                "waterfall next() called more than once");
+      };
+      try {
+        if (listener.async) {
+          auto pending = listener.async(input, std::move(next));
+          if (mode == EmitMode::Emit) {
+            auto task = std::async(std::launch::async, [future = std::move(pending),
+                                                        report = options_.on_error]() mutable {
+              try { future.get(); }
+              catch (const std::exception& e) { if (report) report(runtime::make_effect_error(e.what())); }
+              catch (...) { if (report) report(runtime::make_effect_error("unknown error")); }
+            });
+            std::lock_guard lock(mu_);
+            std::erase_if(pending_, [](auto& work) {
+              return work.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+            });
+            pending_.push_back(std::move(task));
+          } else if (mode == EmitMode::Parallel) {
+            out.pending = std::move(pending);
+          } else {
+            out.value = pending.get();
           }
-          advanced = true;
-          current = next_payload;
-          return std::nullopt;
-        };
-        auto outcome = invoke_handler(listener.handler, current, next);
-        if (outcome.threw) {
-          result.errors.push_back(
-              HandlerError{listener.token, std::move(outcome.error)});
-          break;
+        } else {
+          out.value = listener.handler(input, next);
         }
-        // Return values are ignored: only next() advances the chain.
+        return out.value;
+      } catch (const std::exception& error) {
+        fail(error.what());
+      } catch (...) {
+        fail("unknown error");
       }
-      result.value = std::move(current);
-      return result;
+      return {};
+    };
+    if (mode == EmitMode::Waterfall) {
+      dispatch->on_waterfall(event, [invoke](const Value& input, const auto& next) {
+        invoke(input, [next, advanced = false](const Value& value) mutable {
+          if (advanced) throw std::runtime_error("waterfall next() called more than once");
+          advanced = true;
+          next(value);
+          return std::nullopt;
+        });
+      });
+    } else {
+      dispatch->on(event, [invoke](const auto& input) { return invoke(input, invalid_next()); });
     }
   }
+  switch (mode) {
+    case EmitMode::Emit: dispatch->emit(event, payload); break;
+    case EmitMode::Parallel: dispatch->parallel(event, payload); break;
+    case EmitMode::Serial: result.value = dispatch->serial(event, payload).value; break;
+    case EmitMode::Bail: result.bailed = dispatch->bail(event, payload).bailed; break;
+    case EmitMode::Waterfall: result.value = dispatch->waterfall(event, payload).value; break;
+  }
+  for (std::size_t i = 0; i < outcomes.size(); ++i) {
+    auto& out = outcomes[i];
+    if (out.pending.valid()) {
+      try { out.value = out.pending.get(); }
+      catch (const std::exception& e) { out.error = HandlerError{listeners[i].token, e.what()}; }
+      catch (...) { out.error = HandlerError{listeners[i].token, "unknown error"}; }
+    }
+    if (out.error) result.errors.push_back(*out.error);
+    if (!out.value) continue;
+    if (mode == EmitMode::Emit || mode == EmitMode::Parallel) result.results.push_back(*out.value);
+    if (mode == EmitMode::Bail && result.bailed) result.value = *out.value;
+  }
+  if (mode == EmitMode::Serial && result.value) result.results.push_back(*result.value);
   return result;
 }
 
@@ -195,17 +232,17 @@ EmitResult EventBus::waterfall(const std::string& event, const Value& payload,
 }
 
 std::size_t EventBus::listener_count(const std::string& event) const {
-  const std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard lock(subscriptions_->mu);
   std::size_t count = 0;
-  for (const auto& listener : listeners_) {
+  for (const auto& listener : subscriptions_->listeners) {
     if (listener.event == event) ++count;
   }
   return count;
 }
 
 std::size_t EventBus::total_listeners() const {
-  const std::lock_guard<std::mutex> lock(mu_);
-  return listeners_.size();
+  std::lock_guard lock(subscriptions_->mu);
+  return subscriptions_->listeners.size();
 }
 
 }  // namespace zeta::framework

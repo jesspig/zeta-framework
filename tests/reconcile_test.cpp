@@ -280,6 +280,12 @@ int main() {
     CHECK(!rec.stop_component("missing").ok);
     CHECK(!rec.component("missing").has_value());
     CHECK(rec.define_component(plain("ok", {svc("ok.svc", "ok.if")})).ok);
+    {
+      auto duplicate = rec.define_component(plain("ok", {svc("ok.other", "ok.other.if")}));
+      CHECK(!duplicate.ok);
+      CHECK_EQ(duplicate.code, std::string("E-RELOAD-01"));
+      CHECK(duplicate.message.find("duplicate") != std::string::npos);
+    }
     CHECK(rec.stop_component("ok").ok);
     CHECK(rec.start_component("ok").ok);
     CHECK(rec.start_component("ok").ok);

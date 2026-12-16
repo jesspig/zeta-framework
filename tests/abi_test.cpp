@@ -10,7 +10,9 @@ namespace {
 
 ExtensionLoader make_loader() {
   const std::vector<std::string> tags = {"windows", "x64"};
-  return ExtensionLoader(tags);
+  ExtensionReviewConfig config;
+  config.trusted = true;
+  return ExtensionLoader(tags, {}, {}, {}, config);
 }
 
 // Copies the plugin into a fresh manifest dir with a correct digest,
@@ -63,21 +65,24 @@ int main() {
     CHECK(loader.contributions().by_owner("ext.raw").empty());
   }
 
-  // Low ABI plugin: held loaded, init deferred as needs-restart.
+  // Low ABI plugin: not in the host accepted set, rejected with
+  // VERSION_MISMATCH before init (no permanent needs-restart hold).
   {
     ExtensionLoader loader = make_loader();
     auto outcome = load_plugin(loader, "ext.lowabi", LOW_PLUGIN_PATH,
                                "zeta-framework-abi-low");
-    CHECK(outcome.ok);
+    CHECK(!outcome.ok);
+    CHECK_EQ(outcome.error_code, std::string("E-ABI-01"));
+    CHECK(outcome.message.find("VERSION_MISMATCH") != std::string::npos);
     if (outcome.record) {
-      CHECK(outcome.record->state == LoadState::Loaded);
-      CHECK(outcome.record->needs_restart);
+      CHECK(outcome.record->state == LoadState::Failed);
+      CHECK(!outcome.record->needs_restart);
       CHECK(!outcome.record->initialized);
       CHECK_EQ(outcome.record->plugin_abi_version, 0u);
       CHECK(!outcome.record->abi_via_alias);
     }
     CHECK(loader.contributions().by_owner("ext.lowabi").empty());
-    CHECK(loader.unload("ext.lowabi", 1000).ok);
+    CHECK(!loader.unload("ext.lowabi", 1000).ok);
   }
 
   // Future ABI plugin: rejected before init with E-ABI-01.
@@ -146,7 +151,8 @@ int main() {
   // explicitly allows the directory.
   {
     const auto dir = zftest_util::fresh_dir("zeta-framework-abi-outside");
-    zftest_util::write_manifest(dir, "ext.sample", SAMPLE_PLUGIN_PATH, "");
+    zftest_util::write_manifest(dir, "ext.sample", SAMPLE_PLUGIN_PATH,
+                              zftest_util::sha256_of_file(SAMPLE_PLUGIN_PATH));
     ExtensionLoader loader = make_loader();
     loader.register_manifest_file((dir / "manifest.json").string());
     auto outcome = loader.load_in_process("ext.sample");
@@ -156,7 +162,9 @@ int main() {
     const std::vector<std::string> tags = {"windows", "x64"};
     const std::string plugin_dir =
         fs::path(SAMPLE_PLUGIN_PATH).parent_path().generic_string();
-    ExtensionLoader allowing(tags, {}, {}, {plugin_dir});
+    ExtensionReviewConfig trusted;
+    trusted.trusted = true;
+    ExtensionLoader allowing(tags, {}, {}, {plugin_dir}, trusted);
     allowing.register_manifest_file((dir / "manifest.json").string());
     auto allowed_outcome = allowing.load_in_process("ext.sample");
     CHECK(allowed_outcome.ok);

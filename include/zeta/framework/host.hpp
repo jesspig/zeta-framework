@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "zeta/framework/context.hpp"
 #include "zeta/framework/loader.hpp"
 #include "zeta/framework/observability.hpp"
 #include "zeta/framework/process.hpp"
@@ -32,6 +33,19 @@ class FrameworkHost {
   Observability& observability() { return observability_; }
   Reconciler& reconciler() { return reconciler_; }
   ProcessSupervisor& process_supervisor() { return process_supervisor_; }
+
+  struct TrackedRecord {
+    std::string track;
+    std::string id;
+    LoadState state = LoadState::Discovered;
+    std::string detail;
+  };
+  // Unified view over the in-process loader registry and the
+  // out-of-process supervisor registry (F-07 alignment surface:
+  // one query, explicitly labelled tracks).
+  std::vector<TrackedRecord> tracked_records() const;
+
+  Context make_context(std::string realm);
 
   OpenStoreResult open_document_store(const StoreOptions& options) {
     return open_store(options);

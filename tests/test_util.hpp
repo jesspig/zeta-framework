@@ -50,7 +50,9 @@ inline void write_manifest_file(const std::filesystem::path& file_path,
   variant.emplace_back("tags", Value::array(std::move(tags)));
   variant.emplace_back("library", Value::string(library));
   if (!sha256_hex.empty()) {
-    variant.emplace_back("sha256", Value::string(sha256_hex));
+    const std::string digest =
+        sha256_hex.rfind("sha256:", 0) == 0 ? sha256_hex : "sha256:" + sha256_hex;
+    variant.emplace_back("sha256", Value::string(digest));
   }
   Value::Object identity;
   identity.emplace_back("id", Value::string(id));

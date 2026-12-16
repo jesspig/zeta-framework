@@ -43,6 +43,14 @@ ReloadEligibility evaluate_eligibility(const EligibilityInput& input) {
 }
 
 ReconcileOutcome Reconciler::define_component(ComponentSpec spec) {
+  if (!spec.id.empty() && specs_.contains(spec.id)) {
+    return fail_outcome(kReloadError,
+                        "duplicate component definition: " + spec.id);
+  }
+  return store_spec(std::move(spec));
+}
+
+ReconcileOutcome Reconciler::store_spec(ComponentSpec spec) {
   if (spec.id.empty()) {
     return fail_outcome(kReloadError, "component id must be non-empty");
   }
@@ -86,22 +94,30 @@ std::optional<Reconciler::InstallFailure> Reconciler::install_fresh(
       const std::string label =
           std::string(contribution_kind_name(contribution.kind)) + ":" +
           contribution.name;
+      auto slot = std::make_shared<std::uint64_t>(0);
       const bool applied = ctx.effect(
           label,
-          [this, contribution] {
+          [this, contribution, slot] {
             auto registered = contributions_.register_typed(contribution);
             if (!registered.accepted) return false;
+            *slot = registered.generation;
             if (contribution.kind == ContributionKind::Resource) {
               const auto fields = resource_fields(contribution);
               auto synced = resources_.register_resource(
                   fields.first, contribution.name, fields.second);
-              if (!synced.ok) return false;
+              if (!synced.ok) {
+                contributions_.unregister_slot(contribution.owner_id,
+                                               contribution.kind,
+                                               contribution.name, *slot);
+                return false;
+              }
             }
             return true;
           },
-          [this, contribution] {
-            contributions_.unregister(contribution.owner_id,
-                                      contribution.kind, contribution.name);
+          [this, contribution, slot] {
+            contributions_.unregister_slot(contribution.owner_id,
+                                           contribution.kind, contribution.name,
+                                           *slot);
             if (contribution.kind == ContributionKind::Resource) {
               const auto fields = resource_fields(contribution);
               resources_.unregister_resource(fields.first,
@@ -337,7 +353,7 @@ ReloadOutcome Reconciler::reload_all(
     for (auto& contribution : spec.contributions) {
       contribution.owner_id = id;
     }
-    auto defined = define_component(spec);
+    auto defined = store_spec(spec);
     if (!defined.ok) {
       for (auto it = installed_now.rbegin(); it != installed_now.rend(); ++it) {
         dispose_installed(*it);

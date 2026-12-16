@@ -63,11 +63,15 @@ LoadOutcome failure(const std::string& id, LoadRecord record,
 ExtensionLoader::ExtensionLoader(std::vector<std::string> host_tags,
                                  std::vector<std::string> host_include,
                                  std::vector<std::string> host_exclude,
-                                 std::vector<std::string> allowed_library_dirs)
+                                 std::vector<std::string> allowed_library_dirs,
+                                 ExtensionReviewConfig review_policy)
     : host_tags_(std::move(host_tags)),
       host_include_(std::move(host_include)),
       host_exclude_(std::move(host_exclude)),
-      allowed_dirs_(std::move(allowed_library_dirs)) {}
+      allowed_dirs_(std::move(allowed_library_dirs)),
+      policy_(std::move(review_policy)) {
+  contributions_.set_limits(policy_.limits);
+}
 
 ExtensionLoader::~ExtensionLoader() {
   for (auto& entry : loaded_) {
@@ -150,7 +154,7 @@ bool ExtensionLoader::initialize_loaded(const std::string& id,
                                         LoadedLibrary& library,
                                         std::string& message) {
   (void)id;
-  library.services.host_init_level = static_cast<std::uint32_t>(host_level_);
+  // host_init_level is stamped by callers under mu_ before init.
   int rc = -1;
   try {
     rc = library.init_fn(&library.services);
@@ -164,6 +168,19 @@ bool ExtensionLoader::initialize_loaded(const std::string& id,
   }
   library.initialized = true;
   return true;
+}
+
+void ExtensionLoader::set_review_policy(ExtensionReviewConfig config) {
+  {
+    const std::lock_guard<std::mutex> lock(mu_);
+    policy_ = config;
+  }
+  contributions_.set_limits(config.limits);
+}
+
+ExtensionReviewConfig ExtensionLoader::review_policy() const {
+  const std::lock_guard<std::mutex> lock(mu_);
+  return policy_;
 }
 
 std::vector<LoadRecord> ExtensionLoader::scan_directory(const std::string& dir) {
@@ -196,6 +213,8 @@ LoadRecord ExtensionLoader::register_manifest_file(const std::string& path) {
     record.error_code = "E-LOAD-01";
     record.manifest_dir = file_path.parent_path().string();
     const std::lock_guard<std::mutex> lock(mu_);
+    auto existing = records_.find(record.id);
+    if (existing != records_.end()) return existing->second;
     records_[record.id] = record;
     return record;
   }
@@ -208,6 +227,8 @@ LoadRecord ExtensionLoader::register_manifest_file(const std::string& path) {
     record.error_code = "E-LOAD-01";
     record.manifest_dir = file_path.parent_path().string();
     const std::lock_guard<std::mutex> lock(mu_);
+    auto existing = records_.find(record.id);
+    if (existing != records_.end()) return existing->second;
     records_[record.id] = record;
     return record;
   }
@@ -215,11 +236,17 @@ LoadRecord ExtensionLoader::register_manifest_file(const std::string& path) {
                            file_path.parent_path().generic_string());
 }
 
-LoadRecord ExtensionLoader::register_manifest(Manifest manifest,
-                                              std::string manifest_dir) {
+LoadOutcome ExtensionLoader::register_manifest_outcome(
+    Manifest manifest, std::string manifest_dir) {
   const std::lock_guard<std::mutex> lock(mu_);
-  if (loaded_.contains(manifest.id)) {
-    return records_.at(manifest.id);
+  auto existing_it = records_.find(manifest.id);
+  if (existing_it != records_.end()) {
+    LoadOutcome outcome;
+    outcome.ok = false;
+    outcome.record = existing_it->second;
+    outcome.error_code = "E-LOAD-01";
+    outcome.message = "duplicate extension registration: " + manifest.id;
+    return outcome;
   }
   LoadRecord record;
   record.id = manifest.id;
@@ -248,223 +275,309 @@ LoadRecord ExtensionLoader::register_manifest(Manifest manifest,
   }
   record.manifest = std::move(manifest);
   records_[record.id] = record;
-  return record;
-}
-
-LoadOutcome ExtensionLoader::load_in_process(const std::string& id) {
-  const std::lock_guard<std::mutex> lock(mu_);
-  auto record_it = records_.find(id);
-  if (record_it == records_.end()) {
-    LoadOutcome outcome;
-    outcome.ok = false;
-    outcome.error_code = "E-LOAD-01";
-    outcome.message = "unknown extension id: " + id;
-    return outcome;
-  }
-  LoadRecord& record = record_it->second;
-  if (loaded_.contains(id)) {
-    LoadOutcome outcome;
-    outcome.ok = true;
-    outcome.record = record;
-    return outcome;
-  }
-  if (record.state == LoadState::Skipped || record.state == LoadState::Failed) {
-    LoadOutcome outcome;
-    outcome.ok = false;
-    outcome.record = record;
-    outcome.error_code = record.error_code;
-    outcome.message = record.reason;
-    return outcome;
-  }
-  if (!record.variant.has_value()) {
-    record.state = LoadState::Failed;
-    return failure(id, record, "E-LOAD-01", "no library variant selected");
-  }
-
-  fs::path library_path(record.variant->library);
-  if (library_path.is_relative()) {
-    library_path = fs::path(record.manifest_dir) / library_path;
-  }
-  std::error_code ec;
-  if (!fs::is_regular_file(library_path, ec)) {
-    record.state = LoadState::Failed;
-    return failure(id, record, "E-LOAD-01",
-                   "library file not found: " + library_path.generic_string());
-  }
-  bool allowed = within_dir(library_path, fs::path(record.manifest_dir));
-  if (!allowed) {
-    for (const auto& dir : allowed_dirs_) {
-      if (within_dir(library_path, fs::path(dir))) {
-        allowed = true;
-        break;
-      }
-    }
-  }
-  if (!allowed) {
-    record.state = LoadState::Failed;
-    return failure(id, record, "E-LOAD-02",
-                   "library is outside the manifest directory: " +
-                       library_path.generic_string());
-  }
-  if (!record.variant->sha256.empty()) {
-    auto bytes = read_file(library_path);
-    if (!bytes.has_value()) {
-      record.state = LoadState::Failed;
-      return failure(id, record, "E-LOAD-02", "library cannot be read for digest check");
-    }
-    const std::string actual = detail::sha256_hex(*bytes);
-    if (actual != lower_ascii(record.variant->sha256)) {
-      record.state = LoadState::Failed;
-      return failure(id, record, "E-LOAD-02",
-                     "library sha256 mismatch: manifest expects " +
-                         lower_ascii(record.variant->sha256) + " got " + actual);
-    }
-  }
-
-  detail::DynamicLibrary library;
-  if (!library.open(library_path.generic_string())) {
-    record.state = LoadState::Failed;
-    return failure(id, record, "E-LOAD-02",
-                   "library cannot be loaded: " + library.error());
-  }
-  auto resolve = [&](const char* name) { return library.symbol(name); };
-  LoadedLibrary::AbiVersionFn abi_fn = nullptr;
-  bool via_alias = false;
-  if (void* sym = resolve("zeta_ext_abi_version")) {
-    abi_fn = reinterpret_cast<LoadedLibrary::AbiVersionFn>(sym);
-  } else if (void* sym = resolve("zeta_ext_version")) {
-    abi_fn = reinterpret_cast<LoadedLibrary::AbiVersionFn>(sym);
-    via_alias = true;
-  }
-  if (abi_fn == nullptr) {
-    record.state = LoadState::Failed;
-    return failure(id, record, "E-ABI-01",
-                   "library exports no abi version symbol (current or deprecated alias)");
-  }
-  void* init_sym = resolve("zeta_ext_init");
-  if (init_sym == nullptr) {
-    record.state = LoadState::Failed;
-    return failure(id, record, "E-ABI-01", "library exports no zeta_ext_init");
-  }
-  std::uint32_t plugin_abi = 0;
-  try {
-    plugin_abi = abi_fn();
-  } catch (...) {
-    record.state = LoadState::Failed;
-    return failure(id, record, "E-ABI-01", "exception in abi version query");
-  }
-  record.plugin_abi_version = plugin_abi;
-  record.abi_via_alias = via_alias;
-  if (plugin_abi > ZETA_HOST_EXTENSION_ABI_VERSION) {
-    record.state = LoadState::Failed;
-    return failure(id, record, "E-ABI-01",
-                   "extension abi " + std::to_string(plugin_abi) +
-                       " is newer than host abi " +
-                       std::to_string(ZETA_HOST_EXTENSION_ABI_VERSION));
-  }
-
-  auto loaded = std::make_shared<LoadedLibrary>();
-  loaded->path = library_path.generic_string();
-  loaded->abi_version_fn = abi_fn;
-  loaded->init_fn = reinterpret_cast<LoadedLibrary::InitFn>(init_sym);
-  if (void* sym = resolve("zeta_ext_shutdown")) {
-    loaded->shutdown_fn = reinterpret_cast<LoadedLibrary::ShutdownFn>(sym);
-  }
-  if (void* sym = resolve("zeta_ext_required_init_level")) {
-    auto level_fn = reinterpret_cast<LoadedLibrary::AbiVersionFn>(sym);
-    try {
-      loaded->required_level = level_fn();
-    } catch (...) {
-      loaded->required_level = 0;
-    }
-  }
-  loaded->handle = library.release_handle();
-  make_services(*loaded, id);
-  loaded_.emplace(id, loaded);
-  record.library_path = loaded->path;
-  record.state = LoadState::Loaded;
-
-  if (plugin_abi < ZETA_HOST_EXTENSION_ABI_VERSION) {
-    record.needs_restart = true;
-    record.reason =
-        "extension abi " + std::to_string(plugin_abi) +
-        " is below host abi " + std::to_string(ZETA_HOST_EXTENSION_ABI_VERSION) +
-        "; needs restart with a newer host";
-    LoadOutcome outcome;
-    outcome.ok = true;
-    outcome.record = record;
-    return outcome;
-  }
-  if (loaded->required_level >
-      static_cast<std::uint32_t>(host_level_)) {
-    record.needs_restart = true;
-    record.reason = "requires init level " +
-                    std::to_string(loaded->required_level) +
-                    " but host is at " +
-                    std::to_string(static_cast<std::uint32_t>(host_level_)) +
-                    "; init deferred (needs-restart)";
-    LoadOutcome outcome;
-    outcome.ok = true;
-    outcome.record = record;
-    return outcome;
-  }
-  std::string message;
-  if (!initialize_loaded(id, *loaded, message)) {
-    contributions_.unregister_owner(id);
-    close_library(*loaded);
-    loaded_.erase(id);
-    record.state = LoadState::Failed;
-    record.initialized = false;
-    return failure(id, record, "E-ABI-01", message);
-  }
-  record.initialized = true;
-  record.state = LoadState::Active;
-  record.needs_restart = false;
-  record.reason.clear();
   LoadOutcome outcome;
   outcome.ok = true;
   outcome.record = record;
   return outcome;
 }
 
-bool ExtensionLoader::raise_init_level(InitLevel level) {
-  const std::lock_guard<std::mutex> lock(mu_);
-  if (level <= host_level_) return false;
-  host_level_ = level;
-  bool any = false;
-  std::vector<std::string> pending;
-  for (const auto& entry : loaded_) {
-    auto record_it = records_.find(entry.first);
-    if (record_it == records_.end()) continue;
-    if (record_it->second.initialized) continue;
-    if (record_it->second.plugin_abi_version <
-        ZETA_HOST_EXTENSION_ABI_VERSION) {
-      continue;
+LoadRecord ExtensionLoader::register_manifest(Manifest manifest,
+                                              std::string manifest_dir) {
+  auto outcome = register_manifest_outcome(std::move(manifest),
+                                           std::move(manifest_dir));
+  return outcome.record.value_or(LoadRecord{});
+}
+
+LoadOutcome ExtensionLoader::load_in_process(const std::string& id) {
+  std::shared_ptr<LoadedLibrary> loaded;
+  {
+    const std::lock_guard<std::mutex> lock(mu_);
+    auto record_it = records_.find(id);
+    if (record_it == records_.end()) {
+      LoadOutcome outcome;
+      outcome.ok = false;
+      outcome.error_code = "E-LOAD-01";
+      outcome.message = "unknown extension id: " + id;
+      return outcome;
     }
-    if (entry.second->required_level >
-        static_cast<std::uint32_t>(level)) {
-      continue;
+    LoadRecord& record = record_it->second;
+    if (loaded_.contains(id)) {
+      LoadOutcome outcome;
+      outcome.ok = false;
+      outcome.record = record;
+      outcome.error_code = "E-LOAD-01";
+      outcome.message = "already loaded (PLUGIN_ALREADY_INSTALLED): " + id;
+      return outcome;
     }
-    pending.push_back(entry.first);
+    if (record.state == LoadState::Skipped ||
+        record.state == LoadState::Failed) {
+      LoadOutcome outcome;
+      outcome.ok = false;
+      outcome.record = record;
+      outcome.error_code = record.error_code;
+      outcome.message = record.reason;
+      return outcome;
+    }
+    if (!record.variant.has_value()) {
+      record.state = LoadState::Failed;
+      return failure(id, record, "E-LOAD-01", "no library variant selected");
+    }
+
+    fs::path library_path(record.variant->library);
+    if (library_path.is_relative()) {
+      library_path = fs::path(record.manifest_dir) / library_path;
+    }
+    std::error_code ec;
+    if (!fs::is_regular_file(library_path, ec)) {
+      record.state = LoadState::Failed;
+      return failure(id, record, "E-LOAD-01",
+                     "library file not found: " +
+                         library_path.generic_string());
+    }
+    bool allowed = within_dir(library_path, fs::path(record.manifest_dir));
+    if (!allowed) {
+      for (const auto& dir : allowed_dirs_) {
+        if (within_dir(library_path, fs::path(dir))) {
+          allowed = true;
+          break;
+        }
+      }
+    }
+    if (!allowed) {
+      record.state = LoadState::Failed;
+      return failure(id, record, "E-LOAD-02",
+                     "library is outside the manifest directory: " +
+                         library_path.generic_string());
+    }
+    if (!record.variant->sha256.empty()) {
+      auto expected_hex = parse_digest_hex(record.variant->sha256);
+      if (!expected_hex.has_value()) {
+        record.state = LoadState::Failed;
+        return failure(id, record, "E-LOAD-02",
+                       "invalid digest format: expected sha256:<64 lowercase hex>");
+      }
+      auto bytes = read_file(library_path);
+      if (!bytes.has_value()) {
+        record.state = LoadState::Failed;
+        return failure(id, record, "E-LOAD-02",
+                       "library cannot be read for digest check");
+      }
+      const std::string actual = detail::sha256_hex(*bytes);
+      if (actual != *expected_hex) {
+        record.state = LoadState::Failed;
+        return failure(id, record, "E-LOAD-02",
+                       "library sha256 mismatch: manifest expects " +
+                           *expected_hex + " got " + actual);
+      }
+    }
+    {
+      ExtensionPolicyInput input;
+      input.origin = policy_.origin;
+      input.capabilities = record.manifest.capabilities;
+      input.allowed_capabilities = policy_.allowed_capabilities;
+      input.trusted = policy_.trusted;
+      input.digest_required = policy_.digest_required;
+      input.digest_present = !record.variant->sha256.empty();
+      input.untrusted = policy_.untrusted;
+      const ExtensionPolicyResult review = review_extension(input);
+      if (review.decision == PolicyDecision::Deny) {
+        record.state = LoadState::Failed;
+        return failure(id, record, "E-LOAD-02",
+                       "extension review denied: " + review.reason);
+      }
+      if (review.decision == PolicyDecision::AllowSandboxed) {
+        record.sandboxed = true;
+        record.state = LoadState::Failed;
+        return failure(id, record, "E-LOAD-02",
+                       "extension diverted to sandbox track: " +
+                           review.reason);
+      }
+    }
+
+    detail::DynamicLibrary library;
+    if (!library.open(library_path.generic_string())) {
+      record.state = LoadState::Failed;
+      return failure(id, record, "E-LOAD-02",
+                     "library cannot be loaded: " + library.error());
+    }
+    auto resolve = [&](const char* name) { return library.symbol(name); };
+    LoadedLibrary::AbiVersionFn abi_fn = nullptr;
+    bool via_alias = false;
+    if (void* sym = resolve("zeta_ext_abi_version")) {
+      abi_fn = reinterpret_cast<LoadedLibrary::AbiVersionFn>(sym);
+    } else if (void* sym = resolve("zeta_ext_version")) {
+      abi_fn = reinterpret_cast<LoadedLibrary::AbiVersionFn>(sym);
+      via_alias = true;
+    }
+    if (abi_fn == nullptr) {
+      record.state = LoadState::Failed;
+      return failure(id, record, "E-ABI-01",
+                     "library exports no abi version symbol (current or deprecated alias)");
+    }
+    void* init_sym = resolve("zeta_ext_init");
+    if (init_sym == nullptr) {
+      record.state = LoadState::Failed;
+      return failure(id, record, "E-ABI-01",
+                     "library exports no zeta_ext_init");
+    }
+    std::uint32_t plugin_abi = 0;
+    try {
+      plugin_abi = abi_fn();
+    } catch (...) {
+      record.state = LoadState::Failed;
+      return failure(id, record, "E-ABI-01",
+                     "exception in abi version query");
+    }
+    record.plugin_abi_version = plugin_abi;
+    record.abi_via_alias = via_alias;
+    if (!accepts_extension_abi(plugin_abi)) {
+      record.state = LoadState::Failed;
+      return failure(id, record, "E-ABI-01",
+                     "VERSION_MISMATCH: extension abi " +
+                         std::to_string(plugin_abi) +
+                         " is not accepted by host [1]");
+    }
+
+    loaded = std::make_shared<LoadedLibrary>();
+    loaded->path = library_path.generic_string();
+    loaded->abi_version_fn = abi_fn;
+    loaded->init_fn = reinterpret_cast<LoadedLibrary::InitFn>(init_sym);
+    if (void* sym = resolve("zeta_ext_shutdown")) {
+      loaded->shutdown_fn =
+          reinterpret_cast<LoadedLibrary::ShutdownFn>(sym);
+    }
+    if (void* sym = resolve("zeta_ext_required_init_level")) {
+      auto level_fn = reinterpret_cast<LoadedLibrary::AbiVersionFn>(sym);
+      try {
+        loaded->required_level = level_fn();
+      } catch (...) {
+        loaded->required_level = 0;
+      }
+    }
+    loaded->handle = library.release_handle();
+    make_services(*loaded, id);
+    record.library_path = loaded->path;
+    record.state = LoadState::Loaded;
+
+    if (loaded->required_level >
+        static_cast<std::uint32_t>(host_level_)) {
+      loaded_.emplace(id, loaded);
+      record.needs_restart = true;
+      record.init_deferred = true;
+      record.reason = "requires init level " +
+                      std::to_string(loaded->required_level) +
+                      " but host is at " +
+                      std::to_string(static_cast<std::uint32_t>(host_level_)) +
+                      "; init deferred by level gate";
+      LoadOutcome outcome;
+      outcome.ok = true;
+      outcome.record = record;
+      return outcome;
+    }
   }
-  for (const auto& pending_id : pending) {
+  // Plugin init runs outside mu_ so callbacks may re-enter loader
+  // queries without self-locking; the result is committed atomically.
+  std::string message;
+  if (!initialize_loaded(id, *loaded, message)) {
+    contributions_.unregister_owner(id);
+    close_library(*loaded);
+    const std::lock_guard<std::mutex> lock(mu_);
+    auto record_it = records_.find(id);
+    if (record_it != records_.end()) {
+      record_it->second.state = LoadState::Failed;
+      record_it->second.initialized = false;
+      record_it->second.init_deferred = false;
+      return failure(id, record_it->second, "E-ABI-01", message);
+    }
+    LoadOutcome outcome;
+    outcome.ok = false;
+    outcome.error_code = "E-ABI-01";
+    outcome.message = message;
+    return outcome;
+  }
+  {
+    const std::lock_guard<std::mutex> lock(mu_);
+    auto record_it = records_.find(id);
+    if (record_it == records_.end()) {
+      close_library(*loaded);
+      LoadOutcome outcome;
+      outcome.ok = false;
+      outcome.error_code = "E-LOAD-01";
+      outcome.message = "unknown extension id: " + id;
+      return outcome;
+    }
+    if (loaded_.contains(id)) {
+      close_library(*loaded);
+      LoadOutcome outcome;
+      outcome.ok = false;
+      outcome.record = record_it->second;
+      outcome.error_code = "E-LOAD-01";
+      outcome.message = "already loaded (PLUGIN_ALREADY_INSTALLED): " + id;
+      return outcome;
+    }
+    loaded_.emplace(id, loaded);
+    record_it->second.initialized = true;
+    record_it->second.state = LoadState::Active;
+    record_it->second.needs_restart = false;
+    record_it->second.init_deferred = false;
+    record_it->second.reason.clear();
+    LoadOutcome outcome;
+    outcome.ok = true;
+    outcome.record = record_it->second;
+    return outcome;
+  }
+}
+
+bool ExtensionLoader::raise_init_level(InitLevel level) {
+  std::vector<std::pair<std::string, std::shared_ptr<LoadedLibrary>>> pending;
+  {
+    const std::lock_guard<std::mutex> lock(mu_);
+    if (level <= host_level_) return false;
+    host_level_ = level;
+    for (const auto& entry : loaded_) {
+      auto record_it = records_.find(entry.first);
+      if (record_it == records_.end()) continue;
+      if (record_it->second.initialized) continue;
+      if (!accepts_extension_abi(record_it->second.plugin_abi_version)) {
+        continue;
+      }
+      if (entry.second->required_level >
+          static_cast<std::uint32_t>(level)) {
+        continue;
+      }
+      entry.second->services.host_init_level =
+          static_cast<std::uint32_t>(level);
+      pending.emplace_back(entry.first, entry.second);
+    }
+  }
+  bool any = false;
+  for (const auto& entry : pending) {
+    const std::string& pending_id = entry.first;
+    std::string message;
+    const bool initialized =
+        initialize_loaded(pending_id, *entry.second, message);
+    const std::lock_guard<std::mutex> lock(mu_);
     auto loaded_it = loaded_.find(pending_id);
     auto record_it = records_.find(pending_id);
-    if (loaded_it == loaded_.end() || record_it == records_.end()) continue;
-    std::string message;
-    if (initialize_loaded(pending_id, *loaded_it->second, message)) {
+    if (loaded_it == loaded_.end() || loaded_it->second != entry.second ||
+        record_it == records_.end()) {
+      continue;
+    }
+    if (initialized) {
       record_it->second.initialized = true;
       record_it->second.state = LoadState::Active;
       record_it->second.needs_restart = false;
+      record_it->second.init_deferred = false;
       record_it->second.reason.clear();
       any = true;
     } else {
       contributions_.unregister_owner(pending_id);
-      close_library(*loaded_it->second);
+      close_library(*entry.second);
       loaded_.erase(loaded_it);
       record_it->second.state = LoadState::Failed;
       record_it->second.initialized = false;
       record_it->second.needs_restart = false;
+      record_it->second.init_deferred = false;
       record_it->second.reason = message;
       record_it->second.error_code = "E-ABI-01";
     }
@@ -472,30 +585,35 @@ bool ExtensionLoader::raise_init_level(InitLevel level) {
   return any;
 }
 
-UnloadOutcome ExtensionLoader::unload(const std::string& id, int timeout_ms) {
-  std::shared_ptr<LoadedLibrary> library;
-  {
-    const std::lock_guard<std::mutex> lock(mu_);
-    auto it = loaded_.find(id);
-    if (it == loaded_.end()) {
-      return UnloadOutcome{false, "extension is not loaded in process: " + id};
-    }
-    library = it->second;
+UnloadOutcome ExtensionLoader::unload(const std::string& id,
+                                       int timeout_ms) {
+  // The whole check-zero -> remove -> shutdown sequence runs in this
+  // one critical section. begin_call needs mu_, so it cannot add a new
+  // outstanding call after the zero check; once closing is set (or the
+  // entry is removed) begin_call is refused. CallToken release only
+  // touches the atomic counter, so waiting here cannot deadlock.
+  const std::lock_guard<std::mutex> lock(mu_);
+  auto it = loaded_.find(id);
+  if (it == loaded_.end()) {
+    return UnloadOutcome{false,
+                         "extension is not loaded in process: " + id};
   }
+  std::shared_ptr<LoadedLibrary> library = it->second;
+  library->closing = true;
   const auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(timeout_ms < 0 ? 0 : timeout_ms);
   while (library->outstanding->load() > 0) {
     if (std::chrono::steady_clock::now() >= deadline) {
-      return UnloadOutcome{false,
-                           "unload refused after quiet-confirmation timeout: " +
-                               std::to_string(library->outstanding->load()) +
-                               " call(s) still outstanding for " + id +
-                               "; library kept loaded"};
+      library->closing = false;
+      return UnloadOutcome{
+          false,
+          "unload refused after quiet-confirmation timeout: " +
+              std::to_string(library->outstanding->load()) +
+              " call(s) still outstanding for " + id +
+              "; library kept loaded"};
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  const std::lock_guard<std::mutex> lock(mu_);
-  auto record_it = records_.find(id);
   if (library->initialized && library->shutdown_fn != nullptr) {
     try {
       library->shutdown_fn();
@@ -506,11 +624,14 @@ UnloadOutcome ExtensionLoader::unload(const std::string& id, int timeout_ms) {
   contributions_.unregister_owner(id);
   close_library(*library);
   loaded_.erase(id);
+  auto record_it = records_.find(id);
   if (record_it != records_.end()) {
     record_it->second.state = LoadState::Discovered;
     record_it->second.reason = "unloaded";
     record_it->second.error_code.clear();
     record_it->second.needs_restart = false;
+    record_it->second.init_deferred = false;
+    record_it->second.sandboxed = false;
     record_it->second.initialized = false;
   }
   return UnloadOutcome{true, "unloaded"};
@@ -519,7 +640,7 @@ UnloadOutcome ExtensionLoader::unload(const std::string& id, int timeout_ms) {
 CallToken ExtensionLoader::begin_call(const std::string& id) {
   const std::lock_guard<std::mutex> lock(mu_);
   auto it = loaded_.find(id);
-  if (it == loaded_.end()) return CallToken{};
+  if (it == loaded_.end() || it->second->closing) return CallToken{};
   it->second->outstanding->fetch_add(1);
   return CallToken(it->second->outstanding);
 }

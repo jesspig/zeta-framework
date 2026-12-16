@@ -1,7 +1,7 @@
 #include "zeta/framework/reconcile.hpp"
 
 #include <algorithm>
-#include <memory>
+#include <stdexcept>
 #include <unordered_set>
 #include <utility>
 
@@ -80,78 +80,106 @@ ReconcileOutcome Reconciler::store_spec(ComponentSpec spec) {
   return outcome;
 }
 
+Reconciler::~Reconciler() {
+  const auto order = start_order_;
+  for (auto it = order.rbegin(); it != order.rend(); ++it) dispose_installed(*it);
+  for (auto& [name, gates] : gates_) {
+    for (auto& gate : gates) if (gate.provider) gate.provider->remove();
+  }
+  runtime_.dispose_realm(realm_);
+}
+
+void Reconciler::publish(Gate& gate, const Value& value) {
+  if (gate.provider) gate.provider->remove();
+  gate.provider.reset();
+  if (gate.expected && *gate.expected != value) return;
+  runtime::FiberSpec spec;
+  spec.uid = "gate:" + std::to_string(realm_.id) + ":" + std::to_string(++sequence_);
+  spec.realm = realm_;
+  spec.provide = {gate.key};
+  spec.values[gate.key.symbol] = value;
+  auto result = runtime_.create(std::move(spec));
+  if (result.error) throw std::runtime_error(result.error->message);
+  gate.provider = result.fiber;
+  if (auto error = gate.provider->refresh()) throw std::runtime_error(error->message);
+}
+
+runtime::CoeffectKey Reconciler::gate_for(const Requirement& requirement) {
+  auto& gates = gates_[requirement.key];
+  for (auto& gate : gates) if (gate.expected == requirement.expected) return gate.key;
+  auto& gate = gates.emplace_back(Gate{requirement.expected, runtime::make_key(requirement.key), {}});
+  auto value = values_.find(requirement.key);
+  if (value != values_.end()) publish(gate, value->second);
+  return gate.key;
+}
+
+void Reconciler::set_coeffect(std::string key, Value value) {
+  values_[key] = value;
+  for (auto& gate : gates_[key]) publish(gate, value);
+  refresh_running();
+}
+
+bool Reconciler::erase_coeffect(const std::string& key) {
+  if (!values_.erase(key)) return false;
+  for (auto& gate : gates_[key]) {
+    if (gate.provider) gate.provider->remove();
+    gate.provider.reset();
+  }
+  refresh_running();
+  return true;
+}
+
 std::optional<Reconciler::InstallFailure> Reconciler::install_fresh(
     const std::string& id, const ComponentSpec& spec) {
   runtime::FiberSpec fiber_spec;
-  fiber_spec.name = id;
-  fiber_spec.requirements = spec.coeffect_requirements;
-  fiber_spec.on_activate = [this, id, spec_copy = spec](
-                               runtime::FiberContext& ctx) {
-    if (spec_copy.fail_on_install) {
-      ctx.effect("install:" + id, [] { return false; }, [] { return true; });
-      return;
-    }
-    for (const auto& contribution : spec_copy.contributions) {
-      const std::string label =
-          std::string(contribution_kind_name(contribution.kind)) + ":" +
-          contribution.name;
-      auto slot = std::make_shared<std::uint64_t>(0);
-      const bool applied = ctx.effect(
-          label,
-          [this, contribution, slot] {
-            auto registered = contributions_.register_typed(contribution);
-            if (!registered.accepted) return false;
-            *slot = registered.generation;
-            if (contribution.kind == ContributionKind::Resource) {
-              const auto fields = resource_fields(contribution);
-              auto synced = resources_.register_resource(
-                  fields.first, contribution.name, fields.second);
-              if (!synced.ok) {
-                contributions_.unregister_slot(contribution.owner_id,
-                                               contribution.kind,
-                                               contribution.name, *slot);
-                return false;
-              }
-            }
-            return true;
-          },
-          [this, contribution, slot] {
-            contributions_.unregister_slot(contribution.owner_id,
-                                           contribution.kind, contribution.name,
-                                           *slot);
-            if (contribution.kind == ContributionKind::Resource) {
-              const auto fields = resource_fields(contribution);
-              resources_.unregister_resource(fields.first,
-                                             contribution.name);
-            }
-            return true;
+  fiber_spec.uid = "component:" + std::to_string(realm_.id) + ":" + std::to_string(++sequence_) + ":" + id;
+  fiber_spec.realm = realm_;
+  for (const auto& requirement : spec.coeffect_requirements) {
+    fiber_spec.inject.push_back(gate_for(requirement));
+  }
+  fiber_spec.apply = [this, spec](runtime::FiberContext&, const std::optional<Value>&) {
+    if (spec.fail_on_install) throw std::runtime_error("install failed: " + spec.id);
+    std::vector<runtime::Disposer> undo;
+    try {
+      for (const auto& contribution : spec.contributions) {
+        auto registered = contributions_.register_typed(contribution);
+        if (!registered.accepted) throw std::runtime_error(registered.error);
+        undo.push_back([this, contribution, slot = registered.generation] {
+          contributions_.unregister_slot(contribution.owner_id, contribution.kind,
+                                         contribution.name, slot);
+          return std::nullopt;
+        });
+        if (contribution.kind == ContributionKind::Resource) {
+          auto [category, body] = resource_fields(contribution);
+          auto synced = resources_.register_resource(category, contribution.name, body);
+          if (!synced.ok) throw std::runtime_error("resource rejected: " + contribution.name);
+          undo.push_back([this, category, name = contribution.name] {
+            resources_.unregister_resource(category, name);
+            return std::nullopt;
           });
-      if (!applied) return;
+        }
+      }
+    } catch (...) {
+      std::reverse(undo.begin(), undo.end());
+      runtime::compose_dispose(std::move(undo))();
+      throw;
     }
+    std::reverse(undo.begin(), undo.end());
+    return runtime::Effect::disposer(runtime::compose_dispose(std::move(undo)));
   };
-  auto added = runtime_.add_fiber(std::move(fiber_spec));
-  if (!added.ok()) {
-    return InstallFailure{added.error ? added.error->message
-                                      : "fiber registration failed"};
-  }
+  auto added = runtime_.create(std::move(fiber_spec));
+  if (added.error) return InstallFailure{added.error->message};
+  auto error = added.fiber->refresh();
   ComponentRecord& record = records_[id];
-  record.fiber_id = added.id;
-  record.installed = true;
-  record.running = false;
-  record.last_error.clear();
-  const auto info = runtime_.fiber_info(*added.id);
-  if (info.has_value() && !info->last_error.empty()) {
-    const std::string message = info->last_error;
-    if (info->state != runtime::FiberState::Frozen) {
-      runtime_.remove_fiber(*added.id);
-    }
-    record.installed = false;
-    record.fiber_id.reset();
-    record.last_error = message;
-    return InstallFailure{message};
+  if (error || added.fiber->kind() == runtime::LifecycleState::Kind::Failed) {
+    record.last_error = error ? error->message : added.fiber->state().error;
+    added.fiber->remove();
+    return InstallFailure{record.last_error};
   }
-  record.running = info.has_value() &&
-                   info->state == runtime::FiberState::Active;
+  record.fiber_id = added.fiber->uid();
+  record.installed = true;
+  record.running = added.fiber->kind() == runtime::LifecycleState::Kind::Active;
+  record.last_error.clear();
   if (!contains(start_order_, id)) start_order_.push_back(id);
   return std::nullopt;
 }
@@ -163,12 +191,8 @@ bool Reconciler::dispose_installed(const std::string& id) {
     return true;
   }
   const runtime::FiberId fiber_id = *record_it->second.fiber_id;
-  bool removed = runtime_.remove_fiber(fiber_id);
-  if (!removed) {
-    auto released = runtime_.release_fiber(fiber_id);
-    if (released.ok) removed = runtime_.remove_fiber(fiber_id);
-  }
-  if (!removed) return false;
+  auto fiber = runtime_.fiber(fiber_id);
+  if (fiber && fiber->remove()) return false;
   record_it->second.installed = false;
   record_it->second.running = false;
   record_it->second.fiber_id.reset();
@@ -183,9 +207,9 @@ void Reconciler::refresh_running() {
       record.running = false;
       continue;
     }
-    const auto info = runtime_.fiber_info(*record.fiber_id);
+    const auto info = runtime_.fiber(*record.fiber_id);
     record.running =
-        info.has_value() && info->state == runtime::FiberState::Active;
+        info && info->kind() == runtime::LifecycleState::Kind::Active;
   }
 }
 
@@ -234,8 +258,8 @@ bool Reconciler::is_running(const std::string& id) const {
       !it->second.fiber_id.has_value()) {
     return false;
   }
-  const auto info = runtime_.fiber_info(*it->second.fiber_id);
-  return info.has_value() && info->state == runtime::FiberState::Active;
+  const auto info = runtime_.fiber(*it->second.fiber_id);
+  return info && info->kind() == runtime::LifecycleState::Kind::Active;
 }
 
 ReconcilePlan Reconciler::plan(const std::vector<std::string>& desired_ids) const {
@@ -395,9 +419,9 @@ std::optional<ComponentRecord> Reconciler::component(const std::string& id) cons
   if (it == records_.end()) return std::nullopt;
   ComponentRecord copy = it->second;
   if (copy.installed && copy.fiber_id.has_value()) {
-    const auto info = runtime_.fiber_info(*copy.fiber_id);
+    const auto info = runtime_.fiber(*copy.fiber_id);
     copy.running =
-        info.has_value() && info->state == runtime::FiberState::Active;
+        info && info->kind() == runtime::LifecycleState::Kind::Active;
   }
   return copy;
 }

@@ -45,10 +45,19 @@ struct ReloadEligibility {
 
 ReloadEligibility evaluate_eligibility(const EligibilityInput& input);
 
+struct Requirement {
+  std::string key;
+  std::optional<Value> expected;
+  static Requirement present(std::string key) { return {std::move(key), {}}; }
+  static Requirement equals(std::string key, Value value) {
+    return {std::move(key), std::move(value)};
+  }
+};
+
 struct ComponentSpec {
   std::string id;
   std::vector<Contribution> contributions;
-  std::vector<runtime::Requirement> coeffect_requirements;
+  std::vector<Requirement> coeffect_requirements;
   EligibilityInput eligibility;
   // Fault-injection hook for reload tests: makes activation fail.
   bool fail_on_install = false;
@@ -110,17 +119,22 @@ class Reconciler {
   std::vector<ComponentRecord> components() const;
   std::vector<std::string> started_ids() const { return start_order_; }
 
-  void set_coeffect(std::string key, Value value) {
-    runtime_.set_coeffect(std::move(key), std::move(value));
-    refresh_running();
-  }
-  bool erase_coeffect(const std::string& key) {
-    const bool erased = runtime_.erase_coeffect(key);
-    refresh_running();
-    return erased;
-  }
+  ~Reconciler();
+  void set_coeffect(std::string key, Value value);
+  bool erase_coeffect(const std::string& key);
 
  private:
+  struct Gate {
+    std::optional<Value> expected;
+    runtime::CoeffectKey key;
+    std::shared_ptr<runtime::Fiber> provider;
+  };
+  void publish(Gate& gate, const Value& value);
+  runtime::CoeffectKey gate_for(const Requirement& requirement);
+  std::map<std::string, Value> values_;
+  std::map<std::string, std::vector<Gate>> gates_;
+  runtime::Realm realm_ = runtime::make_realm("reconcile");
+  std::uint64_t sequence_ = 0;
   struct InstallFailure {
     std::string message;
   };

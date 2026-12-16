@@ -5,17 +5,17 @@
 namespace zeta::framework {
 
 const ContextKey& log_key() {
-  static const ContextKey key = define_key("log", "framework");
+  static const ContextKey key = define_key("framework", "log");
   return key;
 }
 
 const ContextKey& trace_key() {
-  static const ContextKey key = define_key("trace", "framework");
+  static const ContextKey key = define_key("framework", "trace");
   return key;
 }
 
 const ContextKey& metrics_key() {
-  static const ContextKey key = define_key("metrics", "framework");
+  static const ContextKey key = define_key("framework", "metrics");
   return key;
 }
 

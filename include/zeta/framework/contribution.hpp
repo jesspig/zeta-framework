@@ -104,6 +104,7 @@ class ContributionRegistry {
   EvaluateLimits limits() const;
 
  private:
+  friend class Reconciler;
   mutable std::mutex mu_;
   std::map<std::pair<ContributionKind, std::string>, Contribution> entries_;
   std::uint64_t next_generation_ = 1;

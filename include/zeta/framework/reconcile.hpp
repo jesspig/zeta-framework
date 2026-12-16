@@ -15,10 +15,8 @@
 // automatically at registration (recorded with the failing gate as
 // the reason) and is skipped by reload, staying installed as-is.
 //
-// reload_all is transactional (DR-02): snapshot the eligible running
-// set, dispose it fully in reverse order, install the new specs as
-// fresh fibers, and on any install failure dispose the partial set
-// and reinstall the snapshot. There is no in-place patching.
+// Prepare changed fibers against isolated slots, publish the registries
+// together, then retire old fibers. Unchanged live fibers retain identity.
 
 #include <cstdint>
 #include <map>
@@ -31,6 +29,8 @@
 #include "zeta/runtime/fiber.hpp"
 
 namespace zeta::framework {
+
+class ExtensionLoader;
 
 struct EligibilityInput {
   bool manifest_ok = true;
@@ -48,6 +48,7 @@ ReloadEligibility evaluate_eligibility(const EligibilityInput& input);
 struct Requirement {
   std::string key;
   std::optional<Value> expected;
+  bool operator==(const Requirement&) const = default;
   static Requirement present(std::string key) { return {std::move(key), {}}; }
   static Requirement equals(std::string key, Value value) {
     return {std::move(key), std::move(value)};
@@ -61,6 +62,7 @@ struct ComponentSpec {
   EligibilityInput eligibility;
   // Fault-injection hook for reload tests: makes activation fail.
   bool fail_on_install = false;
+  std::optional<std::string> code_key;
 };
 
 struct ComponentRecord {
@@ -95,6 +97,7 @@ struct ReloadOutcome {
   std::string message;
   std::vector<std::string> reloaded;
   std::vector<std::string> downgraded;
+  std::vector<std::string> reused, restarted, retried, ended, parked, failed;
 };
 
 class Reconciler {
@@ -103,6 +106,7 @@ class Reconciler {
              ResourceRegistry& resources)
       : runtime_(runtime), contributions_(contributions), resources_(resources) {}
 
+  Reconciler(runtime::Runtime& runtime, ExtensionLoader& loader, ResourceRegistry& resources);
   ReconcileOutcome define_component(ComponentSpec spec);
   ReconcileOutcome start_component(const std::string& id);
   ReconcileOutcome stop_component(const std::string& id);
@@ -154,6 +158,15 @@ class Reconciler {
     return outcome;
   }
 
+  struct Targets {
+    ContributionRegistry* contributions;
+    ResourceRegistry* resources;
+    std::map<std::pair<ContributionKind, std::string>, std::uint64_t> slots;
+  };
+  std::map<std::string, std::shared_ptr<Targets>> targets_;
+  std::shared_ptr<Targets> staging_;
+  const ExtensionLoader* loader_ = nullptr;
+  ReloadEligibility eligibility_for(const ComponentSpec& spec) const;
   runtime::Runtime& runtime_;
   ContributionRegistry& contributions_;
   ResourceRegistry& resources_;

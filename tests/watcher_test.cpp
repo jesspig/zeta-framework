@@ -1,6 +1,8 @@
 #include "test_framework.hpp"
 
 #include <chrono>
+#include <future>
+#include "zeta/framework/hmr.hpp"
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
@@ -48,11 +50,23 @@ void write_file(const std::filesystem::path& path, const std::string& text) {
 }  // namespace
 
 int main() {
-  const auto dir =
-      std::filesystem::temp_directory_path() / "zeta-framework-watcher-test";
+  // Reserve a fresh directory atomically. Other test processes may be
+  // watching the same temporary root at the same time.
+  const auto root = std::filesystem::temp_directory_path();
+  const auto seed = std::chrono::steady_clock::now().time_since_epoch().count();
+  std::filesystem::path dir;
   std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
-  std::filesystem::create_directories(dir);
+  for (unsigned i = 0; i < 64; ++i) {
+    auto candidate = root / ("zeta-framework-watcher-" + std::to_string(seed) +
+                             "-" + std::to_string(i));
+    if (std::filesystem::create_directory(candidate, ec)) {
+      dir = std::move(candidate);
+      break;
+    }
+    if (ec && ec != std::errc::file_exists) break;
+  }
+  CHECK(!dir.empty());
+  if (dir.empty()) return zftest::finish();
 
   FileWatcher watcher;
   CHECK(!watcher.running());
@@ -101,6 +115,50 @@ int main() {
   CHECK(collector.wait_for(FileChangeKind::Created, "again.txt", std::chrono::seconds(5)));
   watcher.stop();
 
+  CHECK(watcher.start(dir.string(), [&](auto& events) {
+    collector.handler()(events);
+    throw std::runtime_error("callback");
+  }, 5));
+  write_file(dir / "throws.txt", "x");
+  CHECK(collector.wait_for(FileChangeKind::Created, "throws.txt", std::chrono::seconds(5)));
+  write_file(dir / "survived.txt", "x");
+  CHECK(collector.wait_for(FileChangeKind::Created, "survived.txt", std::chrono::seconds(5)));
+  watcher.stop();
+  CHECK(watcher.errors().size() >= 2);
+
+  HmrOptions options;
+  options.root = dir.string();
+  options.units = {{"a", "a.ts"}};
+  options.auto_watch = true;
+  options.debounce_ms = 10;
+  std::atomic<bool> reject = false;
+  std::promise<void> applied, reported;
+  options.read_file = [&](const std::string& path) -> std::optional<std::string> {
+    if (reject) throw std::runtime_error("read");
+    std::ifstream input(dir / path);
+    if (!input) return {};
+    std::string value;
+    std::getline(input, value);
+    return value;
+  };
+  options.build = [](auto& unit, auto revision, auto& digest) {
+    return BuildArtifact{unit.id, digest, revision};
+  };
+  options.evaluate = [](auto& artifact) { return std::make_shared<int>(artifact.version); };
+  options.apply = [&](auto&, auto&, auto&) { applied.set_value(); };
+  options.on_error = [&](auto) { reported.set_value(); };
+  HmrController ctrl(options);
+  write_file(dir / "a.ts", "v1");
+  CHECK(applied.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  ctrl.ready();
+  CHECK_EQ(ctrl.revision_of("a"), 1u);
+  reject = true;
+  ctrl.notify_file("a.ts");
+  ctrl.notify_file("a.ts");
+  CHECK(reported.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  ctrl.close();
+  ctrl.ready();
+  CHECK_EQ(ctrl.errors().size(), std::size_t{1});
   std::filesystem::remove_all(dir, ec);
   return zftest::finish();
 }

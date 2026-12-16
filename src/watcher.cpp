@@ -68,8 +68,13 @@ bool FileWatcher::start(std::string directory, FileChangeHandler handler,
 
 void FileWatcher::stop() {
   stop_requested_.store(true);
-  if (thread_.joinable()) thread_.join();
+  if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id()) thread_.join();
   running_.store(false);
+}
+
+std::vector<std::exception_ptr> FileWatcher::errors() const {
+  std::lock_guard lock(error_mu_);
+  return errors_;
 }
 
 void FileWatcher::loop() {
@@ -78,7 +83,14 @@ void FileWatcher::loop() {
   while (!stop_requested_.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
     if (stop_requested_.load()) break;
-    auto current = snapshot(directory_);
+    Snapshot current;
+    try {
+      current = snapshot(directory_);
+    } catch (...) {
+      std::lock_guard lock(error_mu_);
+      errors_.push_back(std::current_exception());
+      continue;
+    }
     std::vector<FileChange> events;
     for (const auto& kv : current) {
       auto it = previous.find(kv.first);
@@ -95,7 +107,12 @@ void FileWatcher::loop() {
     }
     previous = std::move(current);
     if (!events.empty() && handler_ != nullptr) {
-      handler_(events);
+      try {
+        handler_(events);
+      } catch (...) {
+        std::lock_guard lock(error_mu_);
+        errors_.push_back(std::current_exception());
+      }
     }
   }
 }
